@@ -32,7 +32,7 @@ The bundled configuration uses the observed `direct` outbound and its existing `
 
 ## Build and install on Debian 13
 
-Build with Rust 1.95 or later and install `ca-certificates`, `iproute2` and the tools required by enabled features. Use a rootful Docker daemon for container restarts and the Debian nginx stream module for the nginx stream backend.
+Build with Rust 1.95 or later and install `build-essential` for the TLS dependency. On the node, install `ca-certificates`, `iproute2` and the tools required by enabled features. Use a rootful Docker daemon for container restarts and the Debian nginx stream module for the nginx stream backend.
 
 ```sh
 cargo build --release --locked
