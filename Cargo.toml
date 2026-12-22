@@ -23,7 +23,7 @@ getrandom = "0.4"
 nix = { version = "0.32.0", features = ["user"] }
 rand = "0.10"
 shell-words = "1.1.1"
-signal-hook = "0.3"
+signal-hook = "0.4.6"
 tempfile = "3.27.0"
 wait-timeout = "0.2.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
