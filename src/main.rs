@@ -64,10 +64,7 @@ impl Args {
 
 fn main() -> Result<(), eyre::Report> {
     color_eyre::install()?;
-    elog::Dispatcher::new()
-        .chain(std::io::stdout(), log::LevelFilter::Trace)
-        .filter_only_self(true)
-        .apply()?;
+    elog::install()?;
 
     log::info!(
         "{} v{}-{} via {}",
