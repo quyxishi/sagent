@@ -23,13 +23,15 @@ use crate::{
     plan::{Change, FileReload, Plan, Resource, Step},
 };
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const NODE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Deserialize, Serialize)]
 struct Pending {
     plan: Plan,
     attempted: usize,
+    #[serde(default)]
+    ready_to_finalize: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,7 +105,7 @@ impl Store {
         }
         let state = self.read()?;
         ensure!(
-            state.version == STATE_VERSION,
+            matches!(state.version, 1 | STATE_VERSION),
             "unsupported rotation journal version"
         );
         ensure!(
@@ -119,6 +121,15 @@ impl Store {
                     && pending.attempted <= pending.plan.steps.len(),
                 "invalid pending rotation state"
             );
+            if pending.ready_to_finalize {
+                ensure!(
+                    state.version == STATE_VERSION
+                        && pending.plan.steps[..pending.attempted]
+                            .iter()
+                            .any(|step| matches!(step, Step::WaitForNode)),
+                    "invalid rotation finalization state"
+                );
+            }
         }
         Ok(state)
     }
@@ -183,7 +194,7 @@ pub fn run(
         }
         let mut state = store.load(api, cfg)?;
         if state.pending.is_some() {
-            let result = recover(&store, api, &mut state);
+            let result = recover(&store, api, &mut state, &stopping);
             if once {
                 return result;
             }
@@ -251,13 +262,17 @@ fn apply(
         state.last_cycle = now();
         return store.save(state);
     }
-    state.pending = Some(Pending { plan, attempted: 0 });
+    state.pending = Some(Pending {
+        plan,
+        attempted: 0,
+        ready_to_finalize: false,
+    });
     store.save(state)?;
-    if let Err(error) = apply_pending(store, api, state, stopping) {
+    if let Err(error) = apply_until_ready(store, api, state, stopping) {
         log::error!("rotation failed: {error:#}");
         // If a write returned an I/O error, check whether the journal update reached disk.
         *state = store.read().wrap_err("cannot read journal for rollback")?;
-        let recovery = recover(store, api, state);
+        let recovery = recover(store, api, state, stopping);
         return match recovery {
             Ok(()) => Err(error.wrap_err("rotation rolled back")),
             Err(recovery) => {
@@ -265,14 +280,23 @@ fn apply(
             }
         };
     }
-    state.pending = None;
-    state.last_cycle = now();
+    // Keep a durable boundary between rollback and cleanup before removing old routes.
+    state.version = STATE_VERSION;
+    state
+        .pending
+        .as_mut()
+        .ok_or_else(|| eyre!("missing active rotation"))?
+        .ready_to_finalize = true;
     store.save(state)?;
-    log::info!("rotation completed");
-    Ok(())
+    finish_rotation(store, api, state, stopping)
 }
 
-fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -> Result<()> {
+fn apply_until_ready(
+    store: &Store,
+    api: &Api,
+    state: &mut State,
+    stopping: &AtomicBool,
+) -> Result<()> {
     let mut xray_baseline = None;
     loop {
         ensure!(
@@ -284,9 +308,11 @@ fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicB
             .as_mut()
             .ok_or_else(|| eyre!("missing active rotation"))?;
         let index = pending.attempted;
-        let Some(step) = pending.plan.steps.get(index) else {
-            return Ok(());
-        };
+        let step = pending
+            .plan
+            .steps
+            .get(index)
+            .ok_or_else(|| eyre!("rotation plan has no readiness step"))?;
         check_step(api, &pending.plan, step)
             .wrap_err_with(|| format!("precheck {}", step.label()))?;
         pending.attempted += 1;
@@ -299,7 +325,7 @@ fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicB
         let step = &plan.steps[index];
         log::info!("applying {}", step.label());
         if matches!(step, Step::WaitForNode) {
-            wait_for_node(api, plan, xray_baseline.as_ref(), stopping)?;
+            return wait_for_node(api, plan, xray_baseline.as_ref(), stopping);
         } else if let Some(baseline) = change_step(api, plan, step, false)
             .wrap_err_with(|| format!("apply {}", step.label()))?
         {
@@ -308,7 +334,48 @@ fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicB
     }
 }
 
-fn recover(store: &Store, api: &Api, state: &mut State) -> Result<()> {
+fn finish_rotation(
+    store: &Store,
+    api: &Api,
+    state: &mut State,
+    stopping: &AtomicBool,
+) -> Result<()> {
+    while let Some(pending) = &mut state.pending {
+        let Some(step) = pending.plan.steps.get(pending.attempted) else {
+            break;
+        };
+        ensure!(
+            !stopping.load(Ordering::Relaxed),
+            "stop requested during rotation cleanup"
+        );
+        ensure!(
+            matches!(step, Step::File { .. } | Step::Firewall { add: false, .. }),
+            "unexpected step after node readiness"
+        );
+        log::info!("applying {}", step.label());
+        change_step(api, &pending.plan, step, false)
+            .wrap_err_with(|| format!("apply {}", step.label()))?;
+        // Cleanup is idempotent and can be repeated if persisting progress fails.
+        pending.attempted += 1;
+        store.save(state)?;
+    }
+    state.pending = None;
+    state.last_cycle = now();
+    store.save(state)?;
+    log::info!("rotation completed");
+    Ok(())
+}
+
+fn recover(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -> Result<()> {
+    if let Some(pending) = &state.pending
+        && pending.ready_to_finalize
+    {
+        if pending.attempted < pending.plan.steps.len() {
+            wait_for_node(api, &pending.plan, None, stopping)
+                .wrap_err("recheck node before resuming cleanup")?;
+        }
+        return finish_rotation(store, api, state, stopping);
+    }
     while let Some(pending) = &state.pending {
         if pending.attempted == 0 {
             break;
@@ -634,5 +701,67 @@ mod tests {
         assert!(!readiness.ready(&node, requested_at + Duration::from_secs(25)));
         node.xray_uptime = Some(4);
         assert!(readiness.ready(&node, requested_at + Duration::from_secs(25)));
+    }
+
+    #[test]
+    fn recovery_finishes_a_verified_rotation_after_the_final_save_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("active");
+        let unavailable = temp.path().join("unavailable");
+        fs::create_dir(&directory).unwrap();
+        let store = Store {
+            file: directory.join("rotation.json"),
+            _lock: tempfile::tempfile().unwrap(),
+        };
+        let api = Api::new(&crate::config::ApiSettings {
+            base: "http://127.0.0.1:1/api/".parse().unwrap(),
+            token: "test-token".into(),
+            watchdog: Duration::from_secs(1),
+        })
+        .unwrap();
+        let stopping = AtomicBool::new(false);
+        let mut state = State {
+            version: STATE_VERSION,
+            panel: api.base().into(),
+            profile: Uuid::nil(),
+            node: Uuid::nil(),
+            last_cycle: 1,
+            pending: Some(Pending {
+                plan: Plan {
+                    node: Uuid::nil(),
+                    profile: Uuid::nil(),
+                    address: "192.0.2.2".into(),
+                    interface: "eth0".into(),
+                    new_ipv4: None,
+                    steps: vec![
+                        Step::Api {
+                            resource: Resource::Node,
+                            uuid: Uuid::nil(),
+                            fields: Change {
+                                before: json!({"address": "192.0.2.1"}),
+                                after: json!({"address": "192.0.2.2"}),
+                            },
+                        },
+                        Step::WaitForNode,
+                    ],
+                },
+                attempted: 2,
+                ready_to_finalize: true,
+            }),
+        };
+        store.save(&state).unwrap();
+
+        fs::rename(&directory, &unavailable).unwrap();
+        let error = finish_rotation(&store, &api, &mut state, &stopping).unwrap_err();
+        assert!(error.to_string().contains("persist rotation journal"));
+        fs::rename(&unavailable, &directory).unwrap();
+
+        let mut reloaded = store.read().unwrap();
+        assert!(reloaded.pending.as_ref().unwrap().ready_to_finalize);
+        // An attempted rollback would have contacted the API and failed.
+        recover(&store, &api, &mut reloaded, &stopping).unwrap();
+        let completed = store.read().unwrap();
+        assert!(completed.pending.is_none());
+        assert!(completed.last_cycle > 1);
     }
 }

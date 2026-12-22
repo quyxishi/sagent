@@ -48,7 +48,7 @@ sudo systemctl enable --now sagent.service
 journalctl -u sagent.service -f
 ```
 
-The daemon preflights on startup and first rotates after `cycle_interval` has elapsed. The schedule persists across restarts. To run immediately, stop the service and run `sudo /usr/local/bin/sagent once --config /etc/sagent/sagent.toml --env-file /etc/sagent/sagent.env`, then start the service again. If a transaction is already pending, `once` handles rollback and exits.
+The daemon preflights on startup and first rotates after `cycle_interval` has elapsed. The schedule persists across restarts. To run immediately, stop the service and run `sudo /usr/local/bin/sagent once --config /etc/sagent/sagent.toml --env-file /etc/sagent/sagent.env`, then start the service again. If a transaction is already pending, `once` recovers it and exits.
 
 ## Preflight and recovery
 
@@ -60,6 +60,6 @@ wsl -d Ubuntu-24.04 -- cargo test --locked
 
 `check-api` validates configuration, API reachability and Remnawave associations. Linux `check` also builds a rotation plan as root and exercises local preflight checks. The plan contains only the operations allowed by the validated inputs, and its log summary omits credential values. These are runtime preconditions and postconditions inspired by [Rattle contracts](https://github.com/anthropics/rattle).
 
-The service serializes changes through its private state directory, `/var/lib/sagent` by default. It records intended changes before applying them, checks Remnawave field readback and polls the panel's node and Xray status before removing old routing or firewall entries. An API outage pauses new rotations. On failure it reverses attempted changes, and an interrupted rollback resumes on the next healthy start. The pending journal temporarily contains REALITY keys and must stay root-only.
+The service serializes changes through its private state directory, `/var/lib/sagent` by default. It records intended changes before applying them, checks Remnawave field readback and polls the panel's node and Xray status before removing old routing or firewall entries. It rolls back failures before recording node readiness in the journal. Once readiness is recorded, it resumes any unfinished cleanup on the next healthy start. An API outage pauses new rotations and recovery. The pending journal temporarily contains REALITY keys and must stay root-only.
 
 Coordinate manual changes to the managed Remnawave records, nginx map and UFW rules with the service. When current values conflict with a pending journal, use the journal and the service logs to reconcile the affected record or file before retrying. Keep the existing journal available until recovery completes.
