@@ -1,6 +1,12 @@
 mod api;
 mod config;
 mod elog;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod plan;
+#[cfg(target_os = "linux")]
+mod reality;
 
 use std::{env, path::PathBuf};
 
@@ -17,10 +23,13 @@ impl Args {
         let mut args = env::args().skip(1);
         let mode = args.next().unwrap_or_else(|| "--help".into());
         if matches!(mode.as_str(), "-h" | "--help") {
-            println!("Usage: sagent check-api [--config FILE] [--env-file FILE]");
+            println!("Usage: sagent <check-api|check> [--config FILE] [--env-file FILE]");
             return Ok(None);
         }
-        ensure!(mode == "check-api", "unknown mode {mode}");
+        ensure!(
+            matches!(mode.as_str(), "check-api" | "check"),
+            "unknown mode {mode}"
+        );
         let mut config = "sagent.toml".into();
         let mut env_file = None;
         while let Some(flag) = args.next() {
@@ -43,6 +52,7 @@ impl Args {
 }
 
 fn main() -> Result<(), eyre::Report> {
+    color_eyre::install()?;
     elog::Dispatcher::new()
         .chain(std::io::stdout(), log::LevelFilter::Trace)
         .filter_only_self(true)
@@ -64,12 +74,30 @@ fn main() -> Result<(), eyre::Report> {
     let api = api::Api::new(&settings)?;
     api.health()?;
     let snapshot = api.snapshot(&cfg)?;
+    if args.mode == "check" {
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(
+                nix::unistd::geteuid().is_root(),
+                "node preflight requires root"
+            );
+            plan::Plan::prepare(&cfg, snapshot)?.summary();
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(eyre!("node preflight requires Linux"));
+    }
     log::info!(
         "{} passed for profile {}, node {}, and {} visible hosts",
         args.mode,
         snapshot.profile.uuid,
         snapshot.node.uuid,
         snapshot.hosts.len()
+    );
+    log::info!(
+        "cycle interval {} and API watchdog {}",
+        humantime::format_duration(cfg.cycle_interval),
+        humantime::format_duration(settings.watchdog)
     );
     Ok(())
 }

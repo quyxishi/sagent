@@ -1,0 +1,539 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, OpenOptions},
+    io::{Read, Seek},
+    net::Ipv4Addr,
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+use eyre::{Result, WrapErr, ensure, eyre};
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+use wait_timeout::ChildExt;
+
+use crate::config::{dns_name, usable_ipv4};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Requires already separated arguments. Runs with the system tool path and a clean environment.
+pub fn command(program: &str, args: &[&str]) -> Result<String> {
+    let mut output = tempfile::tempfile()?;
+    let mut child = Command::new(program)
+        .args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .wrap_err_with(|| format!("start {program}"))?;
+    let Some(status) = child.wait_timeout(COMMAND_TIMEOUT)? else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(eyre!("{program} timed out"));
+    };
+    ensure!(
+        status.success(),
+        "{program} {} failed ({})",
+        args.first().copied().unwrap_or_default(),
+        status
+            .code()
+            .or_else(|| status.signal())
+            .unwrap_or_default()
+    );
+    output.rewind()?;
+    let mut text = String::new();
+    output.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+    ensure!(
+        text.len() <= 4 * 1024 * 1024,
+        "{program} output exceeded its limit"
+    );
+    Ok(text)
+}
+
+pub fn local_ipv4(interface: &str) -> Result<Vec<Ipv4Addr>> {
+    #[derive(Deserialize)]
+    struct Link {
+        addr_info: Vec<Address>,
+    }
+    #[derive(Deserialize)]
+    struct Address {
+        local: Ipv4Addr,
+        #[serde(default)]
+        valid_life_time: Option<u64>,
+        #[serde(default)]
+        preferred_life_time: Option<u64>,
+        #[serde(default)]
+        flags: Vec<String>,
+    }
+
+    let output = command(
+        "ip",
+        &[
+            "-j", "-4", "address", "show", "dev", interface, "scope", "global",
+        ],
+    )?;
+    let links: Vec<Link> =
+        serde_json::from_str(&output).wrap_err("decode interface IPv4 addresses")?;
+    ensure!(
+        links.len() == 1,
+        "ip returned an unexpected interface list for {interface}"
+    );
+    let mut addresses: Vec<_> = links
+        .into_iter()
+        .flat_map(|link| link.addr_info)
+        .filter(|address| {
+            usable_ipv4(address.local)
+                && address.valid_life_time != Some(0)
+                && address.preferred_life_time != Some(0)
+                && !address
+                    .flags
+                    .iter()
+                    .any(|flag| matches!(flag.as_str(), "tentative" | "dadfailed" | "deprecated"))
+        })
+        .map(|address| address.local)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+pub fn local_matches(name: &str, addresses: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        return addresses.contains(&ip).then_some(ip).into_iter().collect();
+    }
+    let name = name.trim_end_matches('.');
+    if !dns_name(name) {
+        return Vec::new();
+    }
+    let Ok(output) = command("getent", &["ahostsv4", "--", name]) else {
+        return Vec::new();
+    };
+    let found: HashSet<Ipv4Addr> = output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect();
+    addresses
+        .iter()
+        .copied()
+        .filter(|ip| found.contains(ip))
+        .collect()
+}
+
+/// Ensures the returning path resolves to an existing regular file that can be atomically replaced.
+pub fn managed_file(path: &Path) -> Result<(PathBuf, String)> {
+    let path = path
+        .canonicalize()
+        .wrap_err_with(|| format!("resolve {}", path.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("managed file needs a parent directory"))?;
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "managed path must be a regular, single-link file: {}",
+        path.display()
+    );
+    for ancestor in parent.ancestors() {
+        let metadata = fs::metadata(ancestor)?;
+        ensure!(
+            metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+            "managed path needs root-owned directories without group/world write: {}",
+            ancestor.display()
+        );
+    }
+    ensure!(
+        metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+        "managed file must be root-owned without group/world write: {}",
+        path.display()
+    );
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .wrap_err_with(|| format!("open {} read/write", path.display()))?;
+    // Confirm the directory supports creating the temporary file used for atomic replacement.
+    let _probe = NamedTempFile::new_in(parent)
+        .wrap_err_with(|| format!("verify write access in {}", parent.display()))?;
+    let contents =
+        fs::read_to_string(&path).wrap_err_with(|| format!("read {}", path.display()))?;
+    Ok((path, contents))
+}
+
+pub fn nginx_check(map_path: &Path) -> Result<()> {
+    let output = command("nginx", &["-T"])?;
+    let included = output
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("# configuration file ")?
+                .strip_suffix(':')
+        })
+        .any(|path| {
+            Path::new(path)
+                .canonicalize()
+                .is_ok_and(|path| path == map_path)
+        });
+    ensure!(included, "nginx does not include the configured SNI map");
+    command("systemctl", &["is-active", "--quiet", "nginx.service"])?;
+    Ok(())
+}
+
+pub fn docker_check(container: &str) -> Result<()> {
+    let state = docker(&[
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        "{{.State.Running}}",
+        "--",
+        container,
+    ])?;
+    ensure!(
+        state.trim() == "true",
+        "configured Remnawave node container is not running"
+    );
+    Ok(())
+}
+
+pub fn docker(args: &[&str]) -> Result<String> {
+    let mut rootful = vec!["--host", "unix:///var/run/docker.sock"];
+    rootful.extend_from_slice(args);
+    command("docker", &rootful)
+}
+
+pub fn nginx_names(contents: &str) -> HashSet<String> {
+    contents
+        .lines()
+        .filter_map(map_row)
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// Requires literal nginx map entries for the old names.
+/// Ensures each replacement preserves its existing upstream and surrounding bytes.
+pub fn rewrite_map(
+    contents: &str,
+    by_tag: &HashMap<String, HashMap<String, String>>,
+) -> Result<String> {
+    let mut changes = HashMap::new();
+    for entries in by_tag.values() {
+        for (old, new) in entries {
+            ensure!(
+                changes.insert(old.as_str(), new.as_str()).is_none(),
+                "multiple armed inbounds share an SNI in the nginx map"
+            );
+        }
+    }
+    let mut found = HashSet::new();
+    let mut rewritten = String::with_capacity(contents.len());
+    for line in contents.split_inclusive('\n') {
+        if let Some((name, _)) = map_row(line)
+            && let Some(replacement) = changes.get(name.to_ascii_lowercase().as_str())
+        {
+            ensure!(
+                found.insert(name.to_ascii_lowercase()),
+                "duplicate armed SNI entry in nginx map"
+            );
+            let offset = line.len() - line.trim_start().len();
+            rewritten.push_str(&line[..offset]);
+            rewritten.push_str(replacement);
+            rewritten.push_str(&line[offset + name.len()..]);
+        } else {
+            rewritten.push_str(line);
+        }
+    }
+    ensure!(
+        found.len() == changes.len(),
+        "nginx map is missing one or more current REALITY server names"
+    );
+    Ok(rewritten)
+}
+
+fn map_row(line: &str) -> Option<(&str, &str)> {
+    let line = line.split('#').next()?.trim().strip_suffix(';')?;
+    let mut tokens = line.split_whitespace();
+    let name = tokens.next()?;
+    let upstream = tokens.next()?;
+    (name.contains('.') && dns_name(name) && tokens.next().is_none()).then_some((name, upstream))
+}
+
+/// Ensures the one standard IPv4 ICMP echo-accept rule is restricted to the selected host address.
+pub fn restrict_echo(contents: &str, ip: Ipv4Addr) -> Result<String> {
+    let mut result = String::with_capacity(contents.len());
+    let mut matches = 0;
+    for line in contents.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let body = trimmed.split('#').next().unwrap_or_default().trim_end();
+        let tokens: Vec<_> = body.split_whitespace().collect();
+        if tokens.starts_with(&["-A", "ufw-before-input"])
+            && tokens
+                .windows(2)
+                .any(|pair| pair == ["--icmp-type", "echo-request"] || pair == ["--icmp-type", "8"])
+            && tokens.windows(2).any(|pair| pair == ["-j", "ACCEPT"])
+        {
+            matches += 1;
+            let mut rule = tokens;
+            let destinations: Vec<_> = rule
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| matches!(**token, "-d" | "--destination"))
+                .map(|(i, _)| i)
+                .collect();
+            let address = ip.to_string();
+            ensure!(
+                destinations.len() < 2,
+                "ICMP echo rule has multiple destinations"
+            );
+            if let Some(&i) = destinations.first() {
+                ensure!(
+                    i > 0
+                        && rule[i - 1] != "!"
+                        && rule.get(i + 1).is_some_and(|s| !s.starts_with('-')),
+                    "invalid or negated ICMP echo destination"
+                );
+                rule[i + 1] = &address;
+            } else {
+                let i = rule
+                    .iter()
+                    .position(|token| *token == "-j")
+                    .ok_or_else(|| eyre!("missing ICMP jump target"))?;
+                rule.splice(i..i, ["-d", &address]);
+            }
+            let offset = line.len() - line.trim_start().len();
+            result.push_str(&line[..offset]);
+            result.push_str(&rule.join(" "));
+            result.push_str(&line[offset + body.len()..]);
+        } else {
+            result.push_str(line);
+        }
+    }
+    ensure!(
+        matches == 1,
+        "expected exactly one IPv4 ICMP echo-request ACCEPT rule in UFW before.rules"
+    );
+    Ok(result)
+}
+
+// UFW normalizes optional clauses when it prints user rules. Compare rule semantics
+// without the annotation, which UFW may update independently of the filter rule.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct UfwRule {
+    action: String,
+    protocol: String,
+    source: String,
+    destination: Ipv4Addr,
+    port: u16,
+    comment: Option<String>,
+}
+
+impl UfwRule {
+    pub fn from_template(template: &str, ip: Ipv4Addr) -> Result<Self> {
+        let mut tokens =
+            shell_words::split(template).map_err(|_| eyre!("invalid UFW rule template quoting"))?;
+        let position = tokens
+            .windows(2)
+            .position(|pair| pair == ["to", "{cycle_ipv4}"])
+            .ok_or_else(|| eyre!("UFW rule template must use to {{cycle_ipv4}}"))?;
+        tokens[position + 1] = ip.to_string();
+        Self::parse(&tokens).ok_or_else(|| eyre!("UFW template must specify an inbound allow, limit, deny or reject, TCP/UDP and one numeric destination port"))
+    }
+
+    fn parse(tokens: &[String]) -> Option<Self> {
+        let [action, rest @ ..] = tokens else {
+            return None;
+        };
+        if !matches!(action.as_str(), "allow" | "limit" | "deny" | "reject") {
+            return None;
+        }
+        let mut rest = rest;
+        if rest.first().is_some_and(|token| token == "in") {
+            rest = &rest[1..];
+        }
+        let mut source = None;
+        let mut destination = None;
+        let mut port = None;
+        let mut protocol = None;
+        let mut comment = None;
+        while let [keyword, operand, tail @ ..] = rest {
+            match keyword.as_str() {
+                "proto" if protocol.is_none() && matches!(operand.as_str(), "tcp" | "udp") => {
+                    protocol = Some(operand.as_str())
+                }
+                "from" if source.is_none() => source = Some(normalize_source(operand)?),
+                "to" if destination.is_none() => {
+                    destination = Some(
+                        operand
+                            .strip_suffix("/32")
+                            .unwrap_or(operand)
+                            .parse()
+                            .ok()?,
+                    )
+                }
+                "port" if destination.is_some() && port.is_none() => {
+                    port = Some(operand.parse().ok().filter(|port| *port > 0)?)
+                }
+                "comment"
+                    if tail.is_empty()
+                        && !operand.is_empty()
+                        && !operand.contains(['\n', '\r', '\0']) =>
+                {
+                    comment = Some(operand.clone())
+                }
+                _ => return None,
+            }
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(Self {
+            action: action.clone(),
+            protocol: protocol?.into(),
+            source: source.unwrap_or_else(|| "any".into()),
+            destination: destination?,
+            port: port?,
+            comment,
+        })
+    }
+
+    pub fn present(&self, rules: &[Self]) -> bool {
+        rules.iter().any(|rule| {
+            rule.action == self.action
+                && rule.protocol == self.protocol
+                && rule.source == self.source
+                && rule.destination == self.destination
+                && rule.port == self.port
+        })
+    }
+
+    pub fn change(&self, add: bool, dry_run: bool) -> Result<()> {
+        let ip = self.destination.to_string();
+        let port = self.port.to_string();
+        let mut args = Vec::new();
+        if dry_run {
+            args.push("--dry-run");
+        }
+        if !add {
+            args.extend(["--force", "delete"]);
+        }
+        args.extend([
+            &self.action,
+            "proto",
+            &self.protocol,
+            "from",
+            &self.source,
+            "to",
+            &ip,
+            "port",
+            &port,
+        ]);
+        if add && let Some(comment) = &self.comment {
+            args.extend(["comment", comment]);
+        }
+        command("ufw", &args)?;
+        Ok(())
+    }
+}
+
+fn normalize_source(source: &str) -> Option<String> {
+    if matches!(source, "any" | "0.0.0.0/0") {
+        return Some("any".into());
+    }
+    let (address, prefix) = source.split_once('/').unwrap_or((source, "32"));
+    let address: Ipv4Addr = address.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    match prefix {
+        0 => Some("any".into()),
+        1..=31 => Some(format!(
+            "{}/{}",
+            Ipv4Addr::from(u32::from(address) & (u32::MAX << (32 - prefix))),
+            prefix
+        )),
+        32 => Some(address.to_string()),
+        _ => None,
+    }
+}
+
+pub fn ufw_rules() -> Result<Vec<UfwRule>> {
+    let status = command("ufw", &["status"])?;
+    ensure!(
+        status
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim() == "Status: active"),
+        "UFW must be active"
+    );
+    let output = command("ufw", &["show", "added"])?;
+    let rules = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("ufw "))
+        .map(shell_words::split)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| eyre!("could not decode UFW rule listing"))?;
+    Ok(rules
+        .iter()
+        .filter_map(|tokens| UfwRule::parse(tokens))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_rotation_preserves_upstreams_comments_and_unrelated_entries() -> Result<()> {
+        let contents =
+            "  old.example.net backend0; # comment\r\nuntouched.example.net backend1;\r\n";
+        let changes = HashMap::from([(
+            "inbound".into(),
+            HashMap::from([("old.example.net".into(), "new.example.net".into())]),
+        )]);
+        assert_eq!(
+            rewrite_map(contents, &changes)?,
+            "  new.example.net backend0; # comment\r\nuntouched.example.net backend1;\r\n"
+        );
+        assert!(rewrite_map("untouched.example.net backend1;", &changes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ufw_icmp_restricts_rule_with_or_without_a_destination() -> Result<()> {
+        let rule = "-A ufw-before-input -p icmp --icmp-type echo-request";
+        let ip = "192.0.2.4".parse()?;
+        for destination in ["", " -d 192.0.2.8/32", " --destination 192.0.2.8"] {
+            let contents = format!("*filter\n  {rule}{destination} -j ACCEPT # keep\nCOMMIT");
+            let updated = restrict_echo(&contents, ip)?;
+            assert!(updated.contains("192.0.2.4 -j ACCEPT # keep"), "{updated}");
+            assert!(!updated.contains("192.0.2.8"));
+            assert_eq!(restrict_echo(&updated, ip)?, updated);
+        }
+        assert!(restrict_echo(&format!("{rule} ! -d 192.0.2.8 -j ACCEPT"), ip).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ufw_recognizes_equivalent_existing_rule_with_comment() -> Result<()> {
+        let ip = "192.0.2.4".parse()?;
+        let rule = UfwRule::from_template(
+            "allow proto tcp from 192.0.2.6 to {cycle_ipv4} port 443",
+            ip,
+        )?;
+        let shown = shell_words::split(
+            "allow from 192.0.2.6/32 to 192.0.2.4/32 port 443 proto tcp comment 'TLS'",
+        )?;
+        let persisted =
+            UfwRule::parse(&shown).ok_or_else(|| eyre!("failed to parse persisted rule"))?;
+        assert!(rule.present(&[persisted]));
+        assert!(
+            UfwRule::from_template("delete allow proto tcp to {cycle_ipv4} port 443", ip).is_err()
+        );
+        Ok(())
+    }
+}
