@@ -1,0 +1,52 @@
+# Per-node configuration. Verify interface, Docker container and nginx map on the target.
+
+cycle_interval = "4h"
+
+[networking]
+interface = "ens3"
+
+[networking.cycle_ipv4]
+enabled = true # if no IPv4 remaning to cycle, log warning and proceed without IPv4 cycle
+method = "round-robin" # round-robin or random
+node_access = "send-through" # direct or send-through
+reserved_send_through_ipv4 = "192.0.2.35" # excluded from inbound address selection
+reserved_send_through_ipv4_fallback_behaviour = "use-cycle-ip" # use-cycle-ip or suppress
+send_through_outbound_tags = ["direct"] # only these Xray outbounds have sendThrough changed
+ufw_cycle_enabled = true
+ufw_cycle_rules = [ # check for rule existence is not needed, ufw simply says "Skipping adding existing rule" and throws 0 status code
+    "limit proto tcp to {cycle_ipv4} port 60874 comment 'ssh'",
+    "allow proto tcp to {cycle_ipv4} port 80",
+    "allow proto tcp to {cycle_ipv4} port 443",
+    "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 45876 comment 'beszel-agent'",
+    "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 3002 comment 'rwnode'"
+]
+ufw_cycle_icmp_echo_restrict_enabled = true # patches `/etc/ufw/before.rules` so cycle-IPv4 is only who responding to ICMP packets: `-A ufw-before-input -p icmp --icmp-type echo-request -d {cycle_ipv4} -j ACCEPT` (must work when no `-d` is specified and when old address specified), if file is missing => validation error
+
+[remnawave]
+config_profile_uuid = "339671c4-e9ca-48be-baf9-e97eca705254"
+armed_inbounds_tag = ["NL-NIDX03-INBOUND-IDX00", "NL-NIDX03-INBOUND-IDX01"]
+cycle_ipv4_hosts_uuid = ["fc8777d2-74c6-40f9-aa78-2b793368cdd6", "d7d351eb-0279-49a6-bc34-6743e4b9c7da"] # if we cycle IPv4, corresponding hosts addresses must also be updated
+cycle_ipv4_node_uuid = "a0d5d3b1-3e9f-4512-a8fd-ae35c67dc6a3" # if we cycle IPv4, corresponding node address must also be updated
+
+[remnawave.cycle_xray_inbounds]
+enabled = true
+reality_short_id_cycle_enabled = true
+reality_short_id_bytes = 8 # Xray-core allows: 1-8 bytes inclusive
+reality_private_key_cycle_enabled = true
+reality_sni_cycle_enabled = true
+reality_sni_cycle_backend = "nginx-sni-stream" # none or nginx-sni-stream
+reality_sni_domain_candidates = ["gitlab.com", "atlassian.com", "vmware.com"]
+reality_sni_subdomain_cycle_method = "words" # words or hex
+reality_sni_subdomain_cycle_words_count = 3 # limit: 1-8 inclusive
+# reality_sni_subdomain_cycle_words_syllables_count = 2 # optional alternative to range
+reality_sni_subdomain_cycle_words_syllables_range = "2-3" # inclusive, min=1 max=5, incompatible with [`reality_sni_subdomain_cycle_words_syllables_count`]
+reality_sni_subdomain_cycle_words_separators = "-." # be chosen randomly, to generate something like that: `waiter.export-axis.vmware.com`, whitespace treats as empty separator
+reality_sni_subdomain_cycle_words_filter_enabled = true
+reality_sni_subdomain_cycle_words_filter_excludes = ["admin"] # words filter goes bundled-in, ref: `./data/words-filter.json`, take it as an addition-list
+reality_sni_subdomain_cycle_hex_bytes = 4
+restart_remnanode_container_enabled = true
+restart_remnanode_container_name = "remnanode"
+
+[nginx]
+sni_stream_map_path = "/etc/nginx/stream.d/sni-map.conf" # validation pre-checks needed at sagent start: file is exists, current sagent-user have permissions to read&write, listed domains matches with latest fetched server configuration and so on..
+reload_action = "reload" # reload or restart
