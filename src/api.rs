@@ -52,6 +52,8 @@ pub struct Node {
     pub is_connecting: bool,
     #[cfg(target_os = "linux")]
     pub xray_uptime: Option<u64>,
+    #[cfg(target_os = "linux")]
+    pub last_status_change: Option<String>,
     pub config_profile: ActiveProfile,
 }
 

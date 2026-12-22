@@ -273,7 +273,7 @@ fn apply(
 }
 
 fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -> Result<()> {
-    let started = Instant::now();
+    let mut xray_baseline = None;
     loop {
         ensure!(
             !stopping.load(Ordering::Relaxed),
@@ -299,10 +299,11 @@ fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicB
         let step = &plan.steps[index];
         log::info!("applying {}", step.label());
         if matches!(step, Step::WaitForNode) {
-            wait_for_node(api, plan, started, stopping)?;
-        } else {
-            change_step(api, plan, step, false)
-                .wrap_err_with(|| format!("apply {}", step.label()))?;
+            wait_for_node(api, plan, xray_baseline.as_ref(), stopping)?;
+        } else if let Some(baseline) = change_step(api, plan, step, false)
+            .wrap_err_with(|| format!("apply {}", step.label()))?
+        {
+            xray_baseline = Some(baseline);
         }
     }
 }
@@ -367,7 +368,12 @@ fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
     Ok(())
 }
 
-fn change_step(api: &Api, plan: &Plan, step: &Step, reverse: bool) -> Result<()> {
+fn change_step(
+    api: &Api,
+    plan: &Plan,
+    step: &Step,
+    reverse: bool,
+) -> Result<Option<XrayReadiness>> {
     match step {
         Step::Api {
             resource,
@@ -376,8 +382,13 @@ fn change_step(api: &Api, plan: &Plan, step: &Step, reverse: bool) -> Result<()>
         } => {
             let (from, to) = order(fields, reverse);
             let current = api_fields(api, plan, *resource, *uuid, from)?;
+            let xray_baseline = if !reverse && matches!(resource, Resource::Profile) {
+                Some(XrayReadiness::before_change(api, plan.node)?)
+            } else {
+                None
+            };
             if current == *to {
-                return Ok(());
+                return Ok(xray_baseline);
             }
             ensure!(
                 current == *from,
@@ -392,6 +403,7 @@ fn change_step(api: &Api, plan: &Plan, step: &Step, reverse: bool) -> Result<()>
                 "Remnawave {} update did not persist the requested fields",
                 resource.label()
             );
+            return Ok(xray_baseline);
         }
         Step::File {
             path,
@@ -440,11 +452,13 @@ fn change_step(api: &Api, plan: &Plan, step: &Step, reverse: bool) -> Result<()>
         Step::RestartContainer { name } if !reverse => {
             linux::docker(&["restart", "--time", "15", "--", name])?;
             linux::docker_check(name)?;
+            let xray_baseline = XrayReadiness::before_change(api, plan.node)?;
             api.restart_node(plan.node)?;
+            return Ok(Some(xray_baseline));
         }
         Step::RestartContainer { .. } | Step::WaitForNode => (),
     }
-    Ok(())
+    Ok(None)
 }
 
 fn api_fields(
@@ -500,18 +514,40 @@ fn api_fields(
     Ok(Value::Object(selected))
 }
 
-fn wait_for_node(api: &Api, plan: &Plan, started: Instant, stopping: &AtomicBool) -> Result<()> {
+struct XrayReadiness {
+    requested_at: Instant,
+    status_change: Option<String>,
+}
+
+impl XrayReadiness {
+    fn before_change(api: &Api, node: Uuid) -> Result<Self> {
+        let current: Node = api.get(&format!("nodes/{node}"))?;
+        ensure!(current.uuid == node, "API returned an unexpected node UUID");
+        Ok(Self {
+            requested_at: Instant::now(),
+            status_change: current.last_status_change,
+        })
+    }
+
+    fn ready(&self, node: &Node, observed_at: Instant) -> bool {
+        // The panel updates lastStatusChange when its start job completes. Uptime
+        // alone can be an unchanged cached sample from before that job.
+        node.last_status_change.is_some()
+            && node.last_status_change != self.status_change
+            && node.xray_uptime.is_some_and(|seconds| {
+                seconds > 0 && seconds <= observed_at.duration_since(self.requested_at).as_secs()
+            })
+    }
+}
+
+fn wait_for_node(
+    api: &Api,
+    plan: &Plan,
+    xray_baseline: Option<&XrayReadiness>,
+    stopping: &AtomicBool,
+) -> Result<()> {
     let wait_since = Instant::now();
     let route = format!("nodes/{}", plan.node);
-    let fresh_core = plan.steps.iter().any(|step| {
-        matches!(
-            step,
-            Step::Api {
-                resource: Resource::Profile,
-                ..
-            } | Step::RestartContainer { .. }
-        )
-    });
     while wait_since.elapsed() < NODE_TIMEOUT {
         ensure!(
             !stopping.load(Ordering::Relaxed),
@@ -523,20 +559,16 @@ fn wait_for_node(api: &Api, plan: &Plan, started: Instant, stopping: &AtomicBool
                 "selected IPv4 disappeared from the interface"
             );
         }
-        if let Ok(node) = api.get::<Node>(&route) {
-            let booted_recently = node
-                .xray_uptime
-                .is_some_and(|seconds| seconds > 0 && seconds <= started.elapsed().as_secs() + 3);
-            if node.uuid == plan.node
-                && node.config_profile.active_config_profile_uuid == Some(plan.profile)
-                && node.address == plan.address
-                && !node.is_disabled
-                && node.is_connected
-                && !node.is_connecting
-                && (!fresh_core || booted_recently)
-            {
-                return Ok(());
-            }
+        if let Ok(node) = api.get::<Node>(&route)
+            && node.uuid == plan.node
+            && node.config_profile.active_config_profile_uuid == Some(plan.profile)
+            && node.address == plan.address
+            && !node.is_disabled
+            && node.is_connected
+            && !node.is_connecting
+            && xray_baseline.is_none_or(|baseline| baseline.ready(&node, Instant::now()))
+        {
+            return Ok(());
         }
         pause(Duration::from_secs(3), stopping);
     }
@@ -569,5 +601,38 @@ fn pause(duration: Duration, stopping: &AtomicBool) {
             break;
         }
         thread::sleep(remaining.min(Duration::from_secs(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_rejects_a_boot_during_earlier_rotation_steps() {
+        let rotation_started = Instant::now();
+        let requested_at = rotation_started + Duration::from_secs(30);
+        let readiness = XrayReadiness {
+            requested_at,
+            status_change: Some("2026-01-01T00:00:20.000Z".into()),
+        };
+        let mut node: Node = serde_json::from_value(json!({
+            "uuid": Uuid::nil(), "address": "192.0.2.1",
+            "isConnected": true, "isDisabled": false, "isConnecting": false,
+            "lastStatusChange": readiness.status_change,
+            "xrayUptime": 15,
+            "configProfile": {"activeConfigProfileUuid": Uuid::nil(), "activeInbounds": []},
+        }))
+        .unwrap();
+
+        assert!(!readiness.ready(&node, requested_at + Duration::from_secs(5)));
+        // The same old sample now fits the uptime window, but no start job finished.
+        assert!(!readiness.ready(&node, requested_at + Duration::from_secs(20)));
+
+        node.last_status_change = Some("2026-01-01T00:00:51.000Z".into());
+        node.xray_uptime = Some(0);
+        assert!(!readiness.ready(&node, requested_at + Duration::from_secs(25)));
+        node.xray_uptime = Some(4);
+        assert!(readiness.ready(&node, requested_at + Duration::from_secs(25)));
     }
 }
