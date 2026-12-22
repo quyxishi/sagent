@@ -12,57 +12,48 @@ mod reality;
 #[cfg(target_os = "linux")]
 mod service;
 
-use std::{env, path::PathBuf};
+use std::path::PathBuf;
 
-use eyre::{Result, ensure, eyre};
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
+use eyre::Result;
+#[cfg(target_os = "linux")]
+use eyre::ensure;
+#[cfg(not(target_os = "linux"))]
+use eyre::eyre;
 
+#[derive(Parser)]
+#[command(arg_required_else_help = true, args_override_self = true)]
 struct Args {
-    mode: String,
+    #[arg(value_enum)]
+    mode: Mode,
+    #[arg(long, value_name = "FILE", default_value = "sagent.toml")]
     config: PathBuf,
+    #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
+    #[arg(long, value_name = "DIR", default_value = "/var/lib/sagent")]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     state_dir: PathBuf,
 }
 
-impl Args {
-    fn parse() -> Result<Option<Self>> {
-        let mut args = env::args().skip(1);
-        let mode = args.next().unwrap_or_else(|| "--help".into());
-        if matches!(mode.as_str(), "-h" | "--help") {
-            println!(
-                "Usage: sagent <check-api|check|once|serve> [--config FILE] [--env-file FILE] [--state-dir DIR]"
-            );
-            return Ok(None);
-        }
-        ensure!(
-            matches!(mode.as_str(), "check-api" | "check" | "once" | "serve"),
-            "unknown mode {mode}"
-        );
-        let mut config = "sagent.toml".into();
-        let mut env_file = None;
-        let mut state_dir = "/var/lib/sagent".into();
-        while let Some(flag) = args.next() {
-            let path = args
-                .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| eyre!("{flag} requires a path"))?;
-            match flag.as_str() {
-                "--config" => config = path,
-                "--env-file" => env_file = Some(path),
-                "--state-dir" => state_dir = path,
-                _ => return Err(eyre!("unknown option {flag}")),
-            }
-        }
-        Ok(Some(Self {
-            mode,
-            config,
-            env_file,
-            state_dir,
-        }))
-    }
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Mode {
+    CheckApi,
+    Check,
+    Once,
+    Serve,
 }
 
 fn main() -> Result<(), eyre::Report> {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(err) if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            Args::command().print_help()?;
+            println!();
+            return Ok(());
+        }
+        Err(err) => err.exit(),
+    };
+
     color_eyre::install()?;
     elog::install()?;
 
@@ -74,20 +65,17 @@ fn main() -> Result<(), eyre::Report> {
         env!("CARGO_PKG_RUSTC_VERSION"),
     );
 
-    let Some(args) = Args::parse()? else {
-        return Ok(());
-    };
     let cfg = config::Config::load(&args.config)?;
     let settings = config::ApiSettings::load(args.env_file.as_deref())?;
     let api = api::Api::new(&settings)?;
-    if args.mode != "check-api" {
+    if args.mode != Mode::CheckApi {
         #[cfg(target_os = "linux")]
         {
             ensure!(
                 nix::unistd::geteuid().is_root(),
                 "node operation requires root"
             );
-            if args.mode == "check" {
+            if args.mode == Mode::Check {
                 api.health()?;
                 let snapshot = api.snapshot(&cfg)?;
                 plan::Plan::prepare(&cfg, snapshot)?.summary();
@@ -98,7 +86,7 @@ fn main() -> Result<(), eyre::Report> {
                 &cfg,
                 &args.state_dir,
                 settings.watchdog,
-                args.mode == "once",
+                args.mode == Mode::Once,
             );
         }
         #[cfg(not(target_os = "linux"))]
@@ -107,8 +95,7 @@ fn main() -> Result<(), eyre::Report> {
     api.health()?;
     let snapshot = api.snapshot(&cfg)?;
     log::info!(
-        "{} passed for profile {}, node {}, and {} visible hosts",
-        args.mode,
+        "check-api passed for profile {}, node {}, and {} visible hosts",
         snapshot.profile.uuid,
         snapshot.node.uuid,
         snapshot.hosts.len()
