@@ -4,8 +4,8 @@ use chrono::Local;
 use colored::Color;
 
 pub fn install() -> Result<(), log::SetLoggerError> {
-    let stdout = io::stdout();
-    let colored = stdout.is_terminal();
+    let stdout: io::Stdout = io::stdout();
+    let colored: bool = stdout.is_terminal();
     log::set_boxed_logger(Box::new(StdoutLogger { stdout, colored }))?;
     log::set_max_level(log::LevelFilter::Trace);
     Ok(())
@@ -26,12 +26,13 @@ impl log::Log for StdoutLogger {
             return;
         }
 
-        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let level = record.level();
-        let module = record.module_path().unwrap_or_default();
-        let mut stdout = self.stdout.lock();
+        let timestamp: chrono::format::DelayedFormat<chrono::format::StrftimeItems<'_>> =
+            Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let level: log::Level = record.level();
+        let module: &str = record.module_path().unwrap_or_default();
+        let mut stdout: io::StdoutLock<'_> = self.stdout.lock();
         if self.colored {
-            let (initial, color) = match level {
+            let (initial, color): (char, Color) = match level {
                 log::Level::Error => ('E', Color::BrightRed),
                 log::Level::Warn => ('W', Color::BrightYellow),
                 log::Level::Info => ('I', Color::BrightWhite),

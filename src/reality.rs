@@ -39,18 +39,18 @@ pub fn rotate(
     opts: &RealityCycle,
     reserved_sni: HashSet<String>,
 ) -> Result<Rotation> {
-    let mut result = Rotation {
+    let mut result: Rotation = Rotation {
         sni: HashMap::new(),
     };
     if !opts.enabled {
         return Ok(result);
     }
 
-    let inbounds = config
+    let inbounds: &mut Vec<Value> = config
         .get_mut("inbounds")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| eyre!("profile must have a literal inbounds array"))?;
-    let mut used_names = reserved_sni;
+    let mut used_names: HashSet<String> = reserved_sni;
     for inbound in inbounds.iter() {
         if let Some(names) = inbound
             .pointer("/streamSettings/realitySettings/serverNames")
@@ -64,15 +64,15 @@ pub fn rotate(
             );
         }
     }
-    let generator = opts
+    let generator: Option<SniGenerator<'_>> = opts
         .reality_sni_cycle_enabled
         .then(|| SniGenerator::new(opts))
         .transpose()?;
     for tag in tags {
         let mut matches = inbounds
             .iter_mut()
-            .filter(|inbound| inbound["tag"].as_str() == Some(tag));
-        let inbound = matches
+            .filter(|inbound: &&mut Value| inbound["tag"].as_str() == Some(tag));
+        let inbound: &mut Value = matches
             .next()
             .ok_or_else(|| eyre!("inbound {tag} missing from raw profile"))?;
         ensure!(
@@ -83,28 +83,28 @@ pub fn rotate(
             inbound["protocol"] == "vless"
                 && inbound
                     .pointer("/streamSettings/security")
-                    .is_some_and(|value| value == "reality"),
+                    .is_some_and(|value: &Value| value == "reality"),
             "inbound {tag} must be VLESS with REALITY security"
         );
-        let reality = inbound
+        let reality: &mut serde_json::Map<String, Value> = inbound
             .pointer_mut("/streamSettings/realitySettings")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| eyre!("inbound {tag} has no literal REALITY settings object"))?;
 
         if opts.reality_private_key_cycle_enabled {
-            let old = reality
+            let old: &str = reality
                 .get("privateKey")
                 .and_then(Value::as_str)
                 .ok_or_else(|| eyre!("inbound {tag} is missing the REALITY private key"))?;
             ensure!(
                 URL_SAFE_NO_PAD
                     .decode(old)
-                    .is_ok_and(|bytes| bytes.len() == 32),
+                    .is_ok_and(|bytes: Vec<u8>| bytes.len() == 32),
                 "invalid private key encoding on inbound {tag}"
             );
-            let mut secret = [0; 32];
+            let mut secret: [u8; 32] = [0; 32];
             random_bytes(&mut secret)?;
-            let new = URL_SAFE_NO_PAD.encode(StaticSecret::from(secret).as_bytes());
+            let new: String = URL_SAFE_NO_PAD.encode(StaticSecret::from(secret).as_bytes());
             ensure!(
                 new != old,
                 "random key matched the current key on inbound {tag}"
@@ -113,28 +113,28 @@ pub fn rotate(
         }
 
         if opts.reality_short_id_cycle_enabled {
-            let ids = reality
+            let ids: &Vec<Value> = reality
                 .get("shortIds")
                 .and_then(Value::as_array)
-                .filter(|ids| !ids.is_empty())
+                .filter(|ids: &&Vec<Value>| !ids.is_empty())
                 .ok_or_else(|| eyre!("inbound {tag} has no short IDs"))?;
-            let mut used = HashSet::new();
+            let mut used: HashSet<String> = HashSet::new();
             for id in ids {
-                let id = id
+                let id: &str = id
                     .as_str()
-                    .filter(|id| {
+                    .filter(|id: &&str| {
                         id.len() <= 16
                             && id.len().is_multiple_of(2)
-                            && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            && id.bytes().all(|byte: u8| byte.is_ascii_hexdigit())
                     })
                     .ok_or_else(|| eyre!("inbound {tag} has an invalid REALITY short ID"))?;
                 used.insert(canonical_id(id));
             }
-            let mut new_ids = Vec::with_capacity(ids.len());
+            let mut new_ids: Vec<String> = Vec::with_capacity(ids.len());
             for _ in ids {
-                let mut next = None;
+                let mut next: Option<String> = None;
                 for _ in 0..2048 {
-                    let value = random_hex(opts.reality_short_id_bytes)?;
+                    let value: String = random_hex(opts.reality_short_id_bytes)?;
                     if used.insert(canonical_id(&value)) {
                         next = Some(value);
                         break;
@@ -146,24 +146,24 @@ pub fn rotate(
         }
 
         if let Some(generator) = &generator {
-            let names = reality
+            let names: &Vec<Value> = reality
                 .get("serverNames")
                 .and_then(Value::as_array)
-                .filter(|names| !names.is_empty())
+                .filter(|names: &&Vec<Value>| !names.is_empty())
                 .ok_or_else(|| eyre!("inbound {tag} has no server names"))?;
-            let mut replacements = HashMap::new();
-            let mut new_names = Vec::with_capacity(names.len());
+            let mut replacements: HashMap<String, String> = HashMap::new();
+            let mut new_names: Vec<String> = Vec::with_capacity(names.len());
             for name in names {
-                let old = name
+                let old: String = name
                     .as_str()
-                    .filter(|name| dns_name(name))
+                    .filter(|name: &&str| dns_name(name))
                     .ok_or_else(|| eyre!("inbound {tag} has a non-DNS REALITY server name"))?
                     .to_ascii_lowercase();
                 ensure!(
                     !replacements.contains_key(&old),
                     "duplicate server name on inbound {tag}"
                 );
-                let new = generator.generate(&mut used_names)?;
+                let new: String = generator.generate(&mut used_names)?;
                 replacements.insert(old, new.clone());
                 new_names.push(new);
             }
@@ -182,31 +182,35 @@ struct SniGenerator<'a> {
 
 impl<'a> SniGenerator<'a> {
     fn new(opts: &'a RealityCycle) -> Result<Self> {
-        let mut words = Vec::new();
+        let mut words: Vec<String> = Vec::new();
         if opts.reality_sni_subdomain_cycle_method == SniMethod::Words {
-            let syllables = opts.syllables()?;
+            let syllables: std::ops::RangeInclusive<u8> = opts.syllables()?;
             let dictionary: Dictionary = serde_json::from_str(include_str!("../data/words.json"))?;
-            let mut excluded = HashSet::new();
+            let mut excluded: HashSet<String> = HashSet::new();
             if opts.reality_sni_subdomain_cycle_words_filter_enabled {
                 let filter: Vec<String> =
                     serde_json::from_str(include_str!("../data/words-filter.json"))?;
-                excluded.extend(filter.into_iter().map(|word| word.to_ascii_lowercase()));
+                excluded.extend(
+                    filter
+                        .into_iter()
+                        .map(|word: String| word.to_ascii_lowercase()),
+                );
             }
             excluded.extend(
                 opts.reality_sni_subdomain_cycle_words_filter_excludes
                     .iter()
-                    .map(|word| word.to_ascii_lowercase()),
+                    .map(|word: &String| word.to_ascii_lowercase()),
             );
             words.extend(
                 dictionary
                     .data
                     .into_iter()
-                    .map(|entry| entry.word)
-                    .filter(|word| syllables.contains(&word.num_syllables))
-                    .map(|word| word.value.to_ascii_lowercase())
-                    .filter(|word| {
+                    .map(|entry: DictionaryEntry| entry.word)
+                    .filter(|word: &Word| syllables.contains(&word.num_syllables))
+                    .map(|word: Word| word.value.to_ascii_lowercase())
+                    .filter(|word: &String| {
                         !word.is_empty()
-                            && word.bytes().all(|byte| byte.is_ascii_lowercase())
+                            && word.bytes().all(|byte: u8| byte.is_ascii_lowercase())
                             && !excluded.contains(word)
                     }),
             );
@@ -217,7 +221,7 @@ impl<'a> SniGenerator<'a> {
                 "SNI word filters selected an empty dictionary"
             );
         }
-        let separators = opts
+        let separators: Vec<char> = opts
             .reality_sni_subdomain_cycle_words_separators
             .chars()
             .collect();
@@ -229,17 +233,17 @@ impl<'a> SniGenerator<'a> {
     }
 
     fn generate(&self, used: &mut HashSet<String>) -> Result<String> {
-        let mut rng = rand::rng();
+        let mut rng: rand::rngs::ThreadRng = rand::rng();
         for _ in 0..256 {
-            let domain = self
+            let domain: &String = self
                 .opts
                 .reality_sni_domain_candidates
                 .choose(&mut rng)
                 .ok_or_else(|| eyre!("no SNI domain candidates"))?;
-            let subdomain = match self.opts.reality_sni_subdomain_cycle_method {
+            let subdomain: String = match self.opts.reality_sni_subdomain_cycle_method {
                 SniMethod::Hex => random_hex(self.opts.reality_sni_subdomain_cycle_hex_bytes)?,
                 SniMethod::Words => {
-                    let mut subdomain = String::new();
+                    let mut subdomain: String = String::new();
                     for i in 0..self.opts.reality_sni_subdomain_cycle_words_count {
                         if i > 0
                             && let Some(separator @ ('-' | '.')) = self.separators.choose(&mut rng)
@@ -255,7 +259,7 @@ impl<'a> SniGenerator<'a> {
                     subdomain
                 }
             };
-            let name = format!("{subdomain}.{}", domain.to_ascii_lowercase());
+            let name: String = format!("{subdomain}.{}", domain.to_ascii_lowercase());
             if dns_name(&name) && used.insert(name.clone()) {
                 return Ok(name);
             }
@@ -276,9 +280,9 @@ fn random_bytes(bytes: &mut [u8]) -> Result<()> {
 
 fn random_hex(length: usize) -> Result<String> {
     use std::fmt::Write as _;
-    let mut bytes = vec![0; length];
+    let mut bytes: Vec<u8> = vec![0; length];
     random_bytes(&mut bytes)?;
-    let mut hex = String::with_capacity(length * 2);
+    let mut hex: String = String::with_capacity(length * 2);
     for byte in bytes {
         write!(hex, "{byte:02x}")?;
     }
@@ -310,8 +314,8 @@ mod tests {
             restart_remnanode_container_name = "remnanode"
         "#,
         )?;
-        let key = URL_SAFE_NO_PAD.encode([7; 32]);
-        let old = json!({
+        let key: String = URL_SAFE_NO_PAD.encode([7; 32]);
+        let old: Value = json!({
             "inbounds": [
                 {"tag": "armed", "protocol": "vless", "streamSettings": {
                     "security": "reality",
@@ -321,9 +325,9 @@ mod tests {
             ],
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         });
-        let mut profile = old.clone();
-        let changes = rotate(&mut profile, &["armed".into()], &opts, HashSet::new())?;
-        let settings = &profile["inbounds"][0]["streamSettings"]["realitySettings"];
+        let mut profile: Value = old.clone();
+        let changes: Rotation = rotate(&mut profile, &["armed".into()], &opts, HashSet::new())?;
+        let settings: &Value = &profile["inbounds"][0]["streamSettings"]["realitySettings"];
         assert_ne!(settings["privateKey"], key);
         assert_eq!(settings["dest"], "127.0.0.1:8443");
         assert_eq!(settings["shortIds"].as_array().map(Vec::len), Some(2));

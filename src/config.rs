@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -147,14 +147,14 @@ pub struct ApiSettings {
 impl Config {
     /// Ensures a successful result satisfies the invariants used to prepare a cycle.
     pub fn load(path: &Path) -> Result<Self> {
-        let contents =
+        let contents: String =
             fs::read_to_string(path).wrap_err_with(|| format!("read {}", path.display()))?;
         // TOML parser context can include a source line. Report the position only.
-        let config: Self = toml::from_str(&contents).map_err(|error| {
+        let config: Self = toml::from_str(&contents).map_err(|error: toml::de::Error| {
             eyre!(
                 "invalid configuration in {} at byte {:?}",
                 path.display(),
-                error.span().map(|span| span.start)
+                error.span().map(|span: std::ops::Range<usize>| span.start)
             )
         })?;
         config.validate()?;
@@ -162,7 +162,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        let ip = &self.networking.cycle_ipv4;
+        let ip: &Ipv4Cycle = &self.networking.cycle_ipv4;
         if ip.enabled {
             ensure!(
                 safe_name(&self.networking.interface),
@@ -181,7 +181,7 @@ impl Config {
                     && ip
                         .send_through_outbound_tags
                         .iter()
-                        .all(|tag| !tag.trim().is_empty())
+                        .all(|tag: &String| !tag.trim().is_empty())
                     && unique(&ip.send_through_outbound_tags),
                 "IPv4 cycling requires explicit, unique send_through_outbound_tags"
             );
@@ -208,11 +208,13 @@ impl Config {
             }
         }
 
-        let r = &self.remnawave.cycle_xray_inbounds;
+        let r: &RealityCycle = &self.remnawave.cycle_xray_inbounds;
         if r.enabled {
-            let tags = &self.remnawave.armed_inbounds_tag;
+            let tags: &[String] = &self.remnawave.armed_inbounds_tag;
             ensure!(
-                !tags.is_empty() && unique(tags) && tags.iter().all(|tag| !tag.trim().is_empty()),
+                !tags.is_empty()
+                    && unique(tags)
+                    && tags.iter().all(|tag: &String| !tag.trim().is_empty()),
                 "REALITY rotation requires unique, nonempty inbound tags"
             );
             if r.reality_short_id_cycle_enabled {
@@ -226,7 +228,7 @@ impl Config {
                     !r.reality_sni_domain_candidates.is_empty()
                         && r.reality_sni_domain_candidates
                             .iter()
-                            .all(|name| dns_name(name) && name.contains('.')),
+                            .all(|name: &String| dns_name(name) && name.contains('.')),
                     "SNI rotation requires valid DNS domain candidates"
                 );
                 match r.reality_sni_subdomain_cycle_method {
@@ -234,9 +236,11 @@ impl Config {
                         (1..=31).contains(&r.reality_sni_subdomain_cycle_hex_bytes)
                             && r.reality_sni_domain_candidates
                                 .iter()
-                                .all(|domain| 2 * r.reality_sni_subdomain_cycle_hex_bytes
-                                    + domain.len()
-                                    < 253),
+                                .all(
+                                    |domain: &String| 2 * r.reality_sni_subdomain_cycle_hex_bytes
+                                        + domain.len()
+                                        < 253
+                                ),
                         "hex SNI must fit in a DNS name and use 1 to 31 bytes"
                     ),
                     SniMethod::Words => {
@@ -248,7 +252,7 @@ impl Config {
                         ensure!(
                             r.reality_sni_subdomain_cycle_words_separators
                                 .chars()
-                                .all(|c| matches!(c, '-' | '.') || c.is_ascii_whitespace()),
+                                .all(|c: char| matches!(c, '-' | '.') || c.is_ascii_whitespace()),
                             "SNI word separators must be hyphen, period or whitespace"
                         );
                     }
@@ -273,14 +277,14 @@ impl Config {
 
 impl RealityCycle {
     pub fn syllables(&self) -> Result<std::ops::RangeInclusive<u8>> {
-        let (min, max) = match (
+        let (min, max): (u8, u8) = match (
             self.reality_sni_subdomain_cycle_words_syllables_count,
             self.reality_sni_subdomain_cycle_words_syllables_range
                 .as_deref(),
         ) {
             (Some(count), None) => (count, count),
             (None, Some(range)) => {
-                let (min, max) = range
+                let (min, max): (&str, &str) = range
                     .split_once('-')
                     .ok_or_else(|| eyre!("syllable range must be min-max"))?;
                 (
@@ -303,28 +307,28 @@ impl RealityCycle {
 
 impl ApiSettings {
     pub fn load(env_file: Option<&Path>) -> Result<Self> {
-        let mut values = std::collections::HashMap::new();
+        let mut values: HashMap<String, String> = HashMap::new();
         if let Some(path) = env_file {
-            let entries = dotenvy::from_path_iter(path)
+            let entries: dotenvy::Iter<fs::File> = dotenvy::from_path_iter(path)
                 .map_err(|_| eyre!("cannot open environment file {}", path.display()))?;
             for entry in entries {
-                let (key, value) = entry
+                let (key, value): (String, String) = entry
                     .map_err(|_| eyre!("invalid entry in environment file {}", path.display()))?;
                 values.insert(key, value);
             }
         }
-        let setting = |key| env::var(key).ok().or_else(|| values.remove(key));
-        let mut setting = setting;
-        let base =
+        let mut setting =
+            |key: &str| -> Option<String> { env::var(key).ok().or_else(|| values.remove(key)) };
+        let base: String =
             setting("REMNAWAVE_API_BASE").ok_or_else(|| eyre!("REMNAWAVE_API_BASE is required"))?;
-        let mut base =
+        let mut base: reqwest::Url =
             reqwest::Url::parse(&base).map_err(|_| eyre!("invalid REMNAWAVE_API_BASE"))?;
-        let loopback = base.host_str().is_some_and(|host| {
+        let loopback: bool = base.host_str().is_some_and(|host: &str| {
             host.eq_ignore_ascii_case("localhost")
                 || host
                     .trim_matches(['[', ']'])
                     .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
+                    .is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
         });
         ensure!(
             (base.scheme() == "https" || (base.scheme() == "http" && loopback))
@@ -336,16 +340,16 @@ impl ApiSettings {
                 && base.path().trim_end_matches('/').ends_with("/api"),
             "API base must end in /api and use HTTPS or loopback HTTP"
         );
-        let path = format!("{}/", base.path().trim_end_matches('/'));
+        let path: String = format!("{}/", base.path().trim_end_matches('/'));
         base.set_path(&path);
-        let token = setting("REMNAWAVE_API_TOKEN")
-            .filter(|token| !token.trim().is_empty())
+        let token: String = setting("REMNAWAVE_API_TOKEN")
+            .filter(|token: &String| !token.trim().is_empty())
             .ok_or_else(|| eyre!("REMNAWAVE_API_TOKEN is required"))?;
         ensure!(
-            token.bytes().all(|byte| byte.is_ascii_graphic()),
+            token.bytes().all(|byte: u8| byte.is_ascii_graphic()),
             "invalid API bearer token"
         );
-        let watchdog =
+        let watchdog: Duration =
             positive_duration(&setting("REMNAWAVE_API_WATCHDOG").unwrap_or_else(|| "5m".into()))
                 .wrap_err("invalid REMNAWAVE_API_WATCHDOG")?;
         Ok(Self {
@@ -361,7 +365,7 @@ fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duratio
 }
 
 fn positive_duration(input: &str) -> Result<Duration> {
-    let duration = humantime::parse_duration(input)
+    let duration: Duration = humantime::parse_duration(input)
         .map_err(|_| eyre!("expected a duration such as 4h or 5m"))?;
     ensure!(
         duration >= Duration::from_secs(1) && duration <= Duration::from_secs(366 * 86400),
@@ -372,13 +376,13 @@ fn positive_duration(input: &str) -> Result<Duration> {
 
 pub fn dns_name(name: &str) -> bool {
     name.len() <= 253
-        && name.split('.').all(|label| {
+        && name.split('.').all(|label: &str| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    .all(|byte: u8| byte.is_ascii_alphanumeric() || byte == b'-')
         })
 }
 
@@ -398,7 +402,7 @@ fn safe_name(name: &str) -> bool {
         .is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            .all(|c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
 }
 
 fn unique<T: Eq + std::hash::Hash>(entries: &[T]) -> bool {
@@ -411,5 +415,5 @@ fn before_rules_path() -> PathBuf {
 
 fn linux_absolute(path: &Path) -> bool {
     path.to_str()
-        .is_some_and(|path| path.starts_with('/') && !path.contains('\\'))
+        .is_some_and(|path: &str| path.starts_with('/') && !path.contains('\\'))
 }

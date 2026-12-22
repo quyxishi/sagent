@@ -44,7 +44,7 @@ enum Mode {
 }
 
 fn main() -> Result<(), eyre::Report> {
-    let args = match Args::try_parse() {
+    let args: Args = match Args::try_parse() {
         Ok(args) => args,
         Err(err) if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             Args::command().print_help()?;
@@ -65,9 +65,9 @@ fn main() -> Result<(), eyre::Report> {
         env!("CARGO_PKG_RUSTC_VERSION"),
     );
 
-    let cfg = config::Config::load(&args.config)?;
-    let settings = config::ApiSettings::load(args.env_file.as_deref())?;
-    let api = api::Api::new(&settings)?;
+    let cfg: config::Config = config::Config::load(&args.config)?;
+    let settings: config::ApiSettings = config::ApiSettings::load(args.env_file.as_deref())?;
+    let api: api::Api = api::Api::new(&settings)?;
     if args.mode != Mode::CheckApi {
         #[cfg(target_os = "linux")]
         {
@@ -77,7 +77,7 @@ fn main() -> Result<(), eyre::Report> {
             );
             if args.mode == Mode::Check {
                 api.health()?;
-                let snapshot = api.snapshot(&cfg)?;
+                let snapshot: api::Snapshot = api.snapshot(&cfg)?;
                 plan::Plan::prepare(&cfg, snapshot)?.summary();
                 return Ok(());
             }
@@ -93,7 +93,7 @@ fn main() -> Result<(), eyre::Report> {
         return Err(eyre!("node operations require Linux"));
     }
     api.health()?;
-    let snapshot = api.snapshot(&cfg)?;
+    let snapshot: api::Snapshot = api.snapshot(&cfg)?;
     log::info!(
         "check-api passed for profile {}, node {}, and {} visible hosts",
         snapshot.profile.uuid,
