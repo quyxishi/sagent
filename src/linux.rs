@@ -1,9 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{Read, Seek},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, Write},
     net::Ipv4Addr,
-    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -61,11 +64,12 @@ pub fn command(program: &str, args: &[&str]) -> Result<String> {
 pub fn local_ipv4(interface: &str) -> Result<Vec<Ipv4Addr>> {
     #[derive(Deserialize)]
     struct Link {
+        #[serde(default)]
         addr_info: Vec<Address>,
     }
     #[derive(Deserialize)]
     struct Address {
-        local: Ipv4Addr,
+        local: Option<Ipv4Addr>,
         #[serde(default)]
         valid_life_time: Option<u64>,
         #[serde(default)]
@@ -90,15 +94,14 @@ pub fn local_ipv4(interface: &str) -> Result<Vec<Ipv4Addr>> {
         .into_iter()
         .flat_map(|link| link.addr_info)
         .filter(|address| {
-            usable_ipv4(address.local)
-                && address.valid_life_time != Some(0)
+            address.valid_life_time != Some(0)
                 && address.preferred_life_time != Some(0)
                 && !address
                     .flags
                     .iter()
                     .any(|flag| matches!(flag.as_str(), "tentative" | "dadfailed" | "deprecated"))
         })
-        .map(|address| address.local)
+        .filter_map(|address| address.local.filter(|ip| usable_ipv4(*ip)))
         .collect();
     addresses.sort_unstable();
     addresses.dedup();
@@ -185,6 +188,28 @@ pub fn nginx_check(map_path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn write_atomic(path: &Path, contents: &[u8], preserve: Option<&fs::Metadata>) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| eyre!("file needs a parent directory"))?;
+    let mut staging = NamedTempFile::new_in(parent)?;
+    staging.write_all(contents)?;
+    if let Some(metadata) = preserve {
+        std::os::unix::fs::fchown(
+            staging.as_file(),
+            Some(metadata.uid()),
+            Some(metadata.gid()),
+        )?;
+        staging
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
+    }
+    staging.as_file().sync_all()?;
+    staging.persist(path).map_err(|error| error.error)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 pub fn docker_check(container: &str) -> Result<()> {
     let state = docker(&[
         "inspect",
@@ -221,7 +246,7 @@ pub fn nginx_names(contents: &str) -> HashSet<String> {
 pub fn rewrite_map(
     contents: &str,
     by_tag: &HashMap<String, HashMap<String, String>>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let mut changes = HashMap::new();
     for entries in by_tag.values() {
         for (old, new) in entries {
@@ -232,6 +257,7 @@ pub fn rewrite_map(
         }
     }
     let mut found = HashSet::new();
+    let mut overlap = String::with_capacity(contents.len());
     let mut rewritten = String::with_capacity(contents.len());
     for line in contents.split_inclusive('\n') {
         if let Some((name, _)) = map_row(line)
@@ -242,10 +268,20 @@ pub fn rewrite_map(
                 "duplicate armed SNI entry in nginx map"
             );
             let offset = line.len() - line.trim_start().len();
-            rewritten.push_str(&line[..offset]);
-            rewritten.push_str(replacement);
-            rewritten.push_str(&line[offset + name.len()..]);
+            let updated = format!(
+                "{}{}{}",
+                &line[..offset],
+                replacement,
+                &line[offset + name.len()..]
+            );
+            overlap.push_str(line);
+            if !line.ends_with('\n') {
+                overlap.push('\n');
+            }
+            overlap.push_str(&updated);
+            rewritten.push_str(&updated);
         } else {
+            overlap.push_str(line);
             rewritten.push_str(line);
         }
     }
@@ -253,7 +289,7 @@ pub fn rewrite_map(
         found.len() == changes.len(),
         "nginx map is missing one or more current REALITY server names"
     );
-    Ok(rewritten)
+    Ok((overlap, rewritten))
 }
 
 fn map_row(line: &str) -> Option<(&str, &str)> {
@@ -326,6 +362,7 @@ pub fn restrict_echo(contents: &str, ip: Ipv4Addr) -> Result<String> {
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct UfwRule {
     action: String,
+    logging: Option<String>,
     protocol: String,
     source: String,
     destination: Ipv4Addr,
@@ -356,6 +393,15 @@ impl UfwRule {
         if rest.first().is_some_and(|token| token == "in") {
             rest = &rest[1..];
         }
+        let logging = if let Some(token) = rest
+            .first()
+            .filter(|token| matches!(token.as_str(), "log" | "log-all"))
+        {
+            rest = &rest[1..];
+            Some(token.clone())
+        } else {
+            None
+        };
         let mut source = None;
         let mut destination = None;
         let mut port = None;
@@ -395,6 +441,7 @@ impl UfwRule {
         }
         Some(Self {
             action: action.clone(),
+            logging,
             protocol: protocol?.into(),
             source: source.unwrap_or_else(|| "any".into()),
             destination: destination?,
@@ -405,12 +452,24 @@ impl UfwRule {
 
     pub fn present(&self, rules: &[Self]) -> bool {
         rules.iter().any(|rule| {
-            rule.action == self.action
-                && rule.protocol == self.protocol
-                && rule.source == self.source
-                && rule.destination == self.destination
-                && rule.port == self.port
+            self.same_filter(rule) && rule.action == self.action && rule.logging == self.logging
         })
+    }
+
+    fn same_filter(&self, rule: &Self) -> bool {
+        rule.protocol == self.protocol
+            && rule.source == self.source
+            && rule.destination == self.destination
+            && rule.port == self.port
+    }
+
+    pub fn ensure_additive(&self, rules: &[Self]) -> Result<()> {
+        ensure!(
+            !rules.iter().any(|rule| self.same_filter(rule)
+                && (self.action != rule.action || self.logging != rule.logging)),
+            "a UFW rule for the same address, protocol and port has a different action or logging mode"
+        );
+        Ok(())
     }
 
     pub fn change(&self, add: bool, dry_run: bool) -> Result<()> {
@@ -423,8 +482,11 @@ impl UfwRule {
         if !add {
             args.extend(["--force", "delete"]);
         }
+        args.push(&self.action);
+        if let Some(logging) = &self.logging {
+            args.push(logging);
+        }
         args.extend([
-            &self.action,
             "proto",
             &self.protocol,
             "from",
@@ -471,16 +533,30 @@ pub fn ufw_rules() -> Result<Vec<UfwRule>> {
         "UFW must be active"
     );
     let output = command("ufw", &["show", "added"])?;
-    let rules = output
+    output
         .lines()
         .filter_map(|line| line.trim().strip_prefix("ufw "))
-        .map(shell_words::split)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| eyre!("could not decode UFW rule listing"))?;
-    Ok(rules
-        .iter()
-        .filter_map(|tokens| UfwRule::parse(tokens))
-        .collect())
+        .map(parse_ufw_listing)
+        .filter_map(|result| result.transpose())
+        .collect()
+}
+
+fn parse_ufw_listing(line: &str) -> Result<Option<UfwRule>> {
+    // UFW prints comments inside literal single quotes, without escaping apostrophes.
+    let (body, comment) = line
+        .split_once(" comment '")
+        .and_then(|(body, comment)| {
+            comment
+                .strip_suffix('\'')
+                .map(|comment| (body, Some(comment)))
+        })
+        .unwrap_or((line, None));
+    let mut tokens =
+        shell_words::split(body).map_err(|_| eyre!("could not decode UFW rule listing"))?;
+    if let Some(comment) = comment {
+        tokens.extend(["comment".into(), comment.into()]);
+    }
+    Ok(UfwRule::parse(&tokens))
 }
 
 #[cfg(test)]
@@ -495,8 +571,13 @@ mod tests {
             "inbound".into(),
             HashMap::from([("old.example.net".into(), "new.example.net".into())]),
         )]);
+        let (overlap, final_map) = rewrite_map(contents, &changes)?;
+        assert!(
+            overlap.contains("old.example.net backend0;")
+                && overlap.contains("new.example.net backend0;")
+        );
         assert_eq!(
-            rewrite_map(contents, &changes)?,
+            final_map,
             "  new.example.net backend0; # comment\r\nuntouched.example.net backend1;\r\n"
         );
         assert!(rewrite_map("untouched.example.net backend1;", &changes).is_err());
@@ -531,6 +612,11 @@ mod tests {
         let persisted =
             UfwRule::parse(&shown).ok_or_else(|| eyre!("failed to parse persisted rule"))?;
         assert!(rule.present(&[persisted]));
+        let existing = parse_ufw_listing(
+            "deny log from 192.0.2.6 to 192.0.2.4 port 443 proto tcp comment 'operator's rule'",
+        )?
+        .ok_or_else(|| eyre!("failed to parse existing logged rule"))?;
+        assert!(rule.ensure_additive(&[existing]).is_err());
         assert!(
             UfwRule::from_template("delete allow proto tcp to {cycle_ipv4} port 443", ip).is_err()
         );

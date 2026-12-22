@@ -177,20 +177,18 @@ impl Config {
                 "duplicate IPv4 host UUID"
             );
             ensure!(
-                ip.send_through_outbound_tags
-                    .iter()
-                    .all(|tag| !tag.trim().is_empty())
+                !ip.send_through_outbound_tags.is_empty()
+                    && ip
+                        .send_through_outbound_tags
+                        .iter()
+                        .all(|tag| !tag.trim().is_empty())
                     && unique(&ip.send_through_outbound_tags),
-                "invalid or duplicate send_through_outbound_tags"
+                "IPv4 cycling requires explicit, unique send_through_outbound_tags"
             );
             if ip.node_access == NodeAccess::SendThrough {
                 ensure!(
                     ip.reserved_send_through_ipv4.is_some_and(usable_ipv4),
                     "send-through mode requires a usable reserved IPv4"
-                );
-                ensure!(
-                    !ip.send_through_outbound_tags.is_empty(),
-                    "send-through mode requires explicit outbound tags"
                 );
             }
             if let Some(reserved) = ip.reserved_send_through_ipv4 {

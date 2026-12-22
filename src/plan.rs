@@ -31,6 +31,14 @@ pub enum Resource {
 }
 
 impl Resource {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Profile => "config-profiles",
+            Self::Host => "hosts",
+            Self::Node => "nodes",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Profile => "profile",
@@ -40,7 +48,7 @@ impl Resource {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum FileReload {
     Nginx { restart: bool },
     Ufw,
@@ -92,7 +100,6 @@ impl Step {
 pub struct Plan {
     pub node: Uuid,
     pub profile: Uuid,
-    pub previous_address: String,
     pub address: String,
     pub interface: String,
     pub new_ipv4: Option<Ipv4Addr>,
@@ -141,10 +148,10 @@ impl Plan {
         } else {
             None
         };
-        if let Some(ip) = &choice {
-            if let Some(egress) = ip.egress {
-                update_egress(&mut profile, &network.send_through_outbound_tags, egress)?;
-            }
+        if let Some(ip) = &choice
+            && let Some(egress) = ip.egress
+        {
+            update_egress(&mut profile, &network.send_through_outbound_tags, egress)?;
         }
         let new_ipv4 = choice.as_ref().map(|ip| ip.next);
         let new_address = new_ipv4.map(|ip| ip.to_string());
@@ -160,12 +167,14 @@ impl Plan {
             let mut seen = Vec::new();
             for template in &network.ufw_cycle_rules {
                 let rule = UfwRule::from_template(template, ip)?;
+                rule.ensure_additive(&seen)?;
                 ensure!(
                     !rule.present(&seen),
                     "duplicate effective UFW rule template"
                 );
                 rule.change(true, true)?;
                 if let Some(ip) = &choice {
+                    rule.ensure_additive(&rules)?;
                     if !rule.present(&rules) {
                         steps.push(Step::Firewall {
                             rule: rule.clone(),
@@ -187,16 +196,29 @@ impl Plan {
             }
         }
 
+        let mut finalize_nginx = None;
         if let Some((path, before)) = nginx_map {
             validate_unique_map_owners(&snapshot.profile.config, &reality.sni)?;
-            let after = linux::rewrite_map(&before, &reality.sni)?;
+            let (overlap, after) = linux::rewrite_map(&before, &reality.sni)?;
             if before != after {
+                let reload = FileReload::Nginx {
+                    restart: cfg.nginx.reload_action.as_str() == "restart",
+                };
                 steps.push(Step::File {
-                    path,
-                    contents: Change { before, after },
-                    reload: FileReload::Nginx {
-                        restart: cfg.nginx.reload_action.as_str() == "restart",
+                    path: path.clone(),
+                    contents: Change {
+                        before,
+                        after: overlap.clone(),
                     },
+                    reload,
+                });
+                finalize_nginx = Some(Step::File {
+                    path,
+                    contents: Change {
+                        before: overlap,
+                        after,
+                    },
+                    reload,
                 });
             }
         }
@@ -238,6 +260,11 @@ impl Plan {
             if let Some(new_address) = &new_address
                 && cfg.remnawave.cycle_ipv4_hosts_uuid.contains(&host.uuid)
             {
+                ensure!(
+                    !host.override_sni_from_address,
+                    "host {} derives its SNI from its address",
+                    host.uuid
+                );
                 before["address"] = json!(host.address);
                 after["address"] = json!(new_address);
             }
@@ -282,6 +309,7 @@ impl Plan {
             }
             steps.push(Step::WaitForNode);
         }
+        steps.extend(finalize_nginx);
         if network.enabled && network.ufw_cycle_icmp_echo_restrict_enabled {
             let (path, before) = linux::managed_file(&network.ufw_before_rules_path)?;
             linux::ufw_rules()?;
@@ -299,7 +327,6 @@ impl Plan {
         Ok(Self {
             node: snapshot.node.uuid,
             profile: snapshot.profile.uuid,
-            previous_address: snapshot.node.address,
             address,
             interface: cfg.networking.interface.clone(),
             new_ipv4,
@@ -354,6 +381,24 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
         .into_iter()
         .next()
         .ok_or_else(|| eyre!("cannot determine the current IPv4"))?;
+    for host in &snapshot.hosts {
+        if host
+            .inbound
+            .as_ref()
+            .is_some_and(|inbound| inbound.config_profile_uuid == Some(snapshot.profile.uuid))
+            && !cfg.remnawave.cycle_ipv4_hosts_uuid.contains(&host.uuid)
+            && resolved
+                .entry(&host.address)
+                .or_insert_with(|| linux::local_matches(&host.address, &addresses))
+                .contains(&current)
+        {
+            log::warn!(
+                "skipping IPv4 cycle because host {} also uses the current address",
+                host.uuid
+            );
+            return Ok(None);
+        }
+    }
     let candidates: Vec<_> = addresses
         .iter()
         .copied()
@@ -401,9 +446,6 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
 }
 
 fn update_egress(profile: &mut Value, tags: &[String], ip: Ipv4Addr) -> Result<()> {
-    if tags.is_empty() {
-        return Ok(());
-    }
     let outbounds = profile
         .get_mut("outbounds")
         .and_then(Value::as_array_mut)

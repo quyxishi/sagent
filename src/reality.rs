@@ -288,12 +288,28 @@ fn random_hex(length: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
 
     #[test]
     fn rotation_preserves_non_rotated_fields_and_short_id_cardinality() -> Result<()> {
-        let cfg: Config = toml::from_str(include_str!("../sagent.toml"))?;
-        let opts = &cfg.remnawave.cycle_xray_inbounds;
+        let opts: RealityCycle = toml::from_str(
+            r#"
+            enabled = true
+            reality_short_id_cycle_enabled = true
+            reality_short_id_bytes = 8
+            reality_private_key_cycle_enabled = true
+            reality_sni_cycle_enabled = true
+            reality_sni_cycle_backend = "nginx-sni-stream"
+            reality_sni_domain_candidates = ["example.net"]
+            reality_sni_subdomain_cycle_method = "words"
+            reality_sni_subdomain_cycle_words_count = 3
+            reality_sni_subdomain_cycle_words_syllables_range = "2-3"
+            reality_sni_subdomain_cycle_words_separators = "-."
+            reality_sni_subdomain_cycle_words_filter_enabled = true
+            reality_sni_subdomain_cycle_hex_bytes = 4
+            restart_remnanode_container_enabled = false
+            restart_remnanode_container_name = "remnanode"
+        "#,
+        )?;
         let key = URL_SAFE_NO_PAD.encode([7; 32]);
         let old = json!({
             "inbounds": [
@@ -306,7 +322,7 @@ mod tests {
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         });
         let mut profile = old.clone();
-        let changes = rotate(&mut profile, &["armed".into()], opts, HashSet::new())?;
+        let changes = rotate(&mut profile, &["armed".into()], &opts, HashSet::new())?;
         let settings = &profile["inbounds"][0]["streamSettings"]["realitySettings"];
         assert_ne!(settings["privateKey"], key);
         assert_eq!(settings["dest"], "127.0.0.1:8443");

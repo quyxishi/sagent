@@ -1,0 +1,573 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use eyre::{Result, WrapErr, ensure, eyre};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    api::{Api, Node},
+    config::Config,
+    linux,
+    plan::{Change, FileReload, Plan, Resource, Step},
+};
+
+const STATE_VERSION: u32 = 1;
+const NODE_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    plan: Plan,
+    attempted: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct State {
+    version: u32,
+    panel: String,
+    profile: Uuid,
+    node: Uuid,
+    last_cycle: u64,
+    pending: Option<Pending>,
+}
+
+struct Store {
+    file: PathBuf,
+    _lock: File,
+}
+
+impl Store {
+    fn open(path: &Path) -> Result<Self> {
+        ensure!(path.is_absolute(), "state directory must be absolute");
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("create state directory {}", path.display()));
+            }
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o077 == 0,
+            "state directory must be a root-owned private directory"
+        );
+        for parent in path.ancestors().skip(1) {
+            let metadata = fs::symlink_metadata(parent)?;
+            ensure!(
+                metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+                "state directory needs root-owned parents without group/world write"
+            );
+        }
+        let lock_path = path.join("rotation.lock");
+        validate_private_file(&lock_path)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        lock.try_lock()
+            .wrap_err("state directory is locked by another sagent process")?;
+        Ok(Self {
+            file: path.join("rotation.json"),
+            _lock: lock,
+        })
+    }
+
+    fn load(&self, api: &Api, cfg: &Config) -> Result<State> {
+        let r = &cfg.remnawave;
+        if !validate_private_file(&self.file)? {
+            let state = State {
+                version: STATE_VERSION,
+                panel: api.base().into(),
+                profile: r.config_profile_uuid,
+                node: r.cycle_ipv4_node_uuid,
+                last_cycle: now(),
+                pending: None,
+            };
+            self.save(&state)?;
+            return Ok(state);
+        }
+        let state = self.read()?;
+        ensure!(
+            state.version == STATE_VERSION,
+            "unsupported rotation journal version"
+        );
+        ensure!(
+            state.panel == api.base()
+                && state.profile == r.config_profile_uuid
+                && state.node == r.cycle_ipv4_node_uuid,
+            "state directory belongs to another panel, profile or node"
+        );
+        if let Some(pending) = &state.pending {
+            ensure!(
+                pending.plan.node == state.node
+                    && pending.plan.profile == state.profile
+                    && pending.attempted <= pending.plan.steps.len(),
+                "invalid pending rotation state"
+            );
+        }
+        Ok(state)
+    }
+
+    fn read(&self) -> Result<State> {
+        serde_json::from_slice(&fs::read(&self.file)?)
+            .map_err(|_| eyre!("invalid persisted rotation journal {}", self.file.display()))
+    }
+
+    fn save(&self, state: &State) -> Result<()> {
+        linux::write_atomic(&self.file, &serde_json::to_vec(state)?, None)
+            .wrap_err("persist rotation journal")
+    }
+}
+
+fn validate_private_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file()
+                    && metadata.nlink() == 1
+                    && metadata.uid() == 0
+                    && metadata.mode() & 0o077 == 0,
+                "{} must be a private root-owned regular file",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn run(
+    api: &Api,
+    cfg: &Config,
+    state_dir: &Path,
+    watchdog: Duration,
+    once: bool,
+) -> Result<()> {
+    let stopping = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
+    let store = Store::open(state_dir)?;
+    let mut startup_check = true;
+    let mut online = true;
+    while !stopping.load(Ordering::Relaxed) {
+        if let Err(error) = api.health() {
+            if once {
+                return Err(error);
+            }
+            if online {
+                log::warn!("rotation paused: {error:#}");
+            }
+            online = false;
+            pause(watchdog, &stopping);
+            continue;
+        }
+        if !online {
+            log::info!("Remnawave API is reachable again");
+            online = true;
+        }
+        let mut state = store.load(api, cfg)?;
+        if state.pending.is_some() {
+            let result = recover(&store, api, &mut state);
+            if once {
+                return result;
+            }
+            if let Err(error) = result {
+                log::error!("rotation recovery is pending: {error:#}");
+                pause(watchdog, &stopping);
+                continue;
+            }
+        }
+
+        let elapsed = Duration::from_secs(now().saturating_sub(state.last_cycle));
+        let due = cfg.cycle_interval.saturating_sub(elapsed);
+        if startup_check || once || due.is_zero() {
+            let result = api
+                .snapshot(cfg)
+                .and_then(|snapshot| Plan::prepare(cfg, snapshot))
+                .and_then(|plan| {
+                    if once || due.is_zero() {
+                        plan.summary();
+                        apply(&store, api, &mut state, plan, &stopping)
+                    } else {
+                        log::info!(
+                            "startup preflight passed. First rotation is due in {}",
+                            humantime::format_duration(due)
+                        );
+                        Ok(())
+                    }
+                });
+            if once {
+                return result;
+            }
+            if let Err(error) = result {
+                log::error!("rotation paused: {error:#}");
+                pause(watchdog, &stopping);
+                continue;
+            }
+            startup_check = false;
+        }
+        let remaining = cfg
+            .cycle_interval
+            .saturating_sub(Duration::from_secs(now().saturating_sub(state.last_cycle)));
+        pause(remaining.min(watchdog), &stopping);
+    }
+    Ok(())
+}
+
+fn apply(
+    store: &Store,
+    api: &Api,
+    state: &mut State,
+    plan: Plan,
+    stopping: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        state.pending.is_none(),
+        "recover the previous rotation before applying another"
+    );
+    if let Some(ip) = plan.new_ipv4 {
+        ensure!(
+            linux::local_ipv4(&plan.interface)?.contains(&ip),
+            "selected IPv4 disappeared from the interface"
+        );
+    }
+    if plan.steps.is_empty() {
+        state.last_cycle = now();
+        return store.save(state);
+    }
+    state.pending = Some(Pending { plan, attempted: 0 });
+    store.save(state)?;
+    if let Err(error) = apply_pending(store, api, state, stopping) {
+        log::error!("rotation failed: {error:#}");
+        // If a write returned an I/O error, check whether the journal update reached disk.
+        *state = store.read().wrap_err("cannot read journal for rollback")?;
+        let recovery = recover(store, api, state);
+        return match recovery {
+            Ok(()) => Err(error.wrap_err("rotation rolled back")),
+            Err(recovery) => {
+                Err(error.wrap_err(format!("rotation rollback remains pending ({recovery:#})")))
+            }
+        };
+    }
+    state.pending = None;
+    state.last_cycle = now();
+    store.save(state)?;
+    log::info!("rotation completed");
+    Ok(())
+}
+
+fn apply_pending(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        ensure!(
+            !stopping.load(Ordering::Relaxed),
+            "stop requested during rotation"
+        );
+        let pending = state
+            .pending
+            .as_mut()
+            .ok_or_else(|| eyre!("missing active rotation"))?;
+        let index = pending.attempted;
+        let Some(step) = pending.plan.steps.get(index) else {
+            return Ok(());
+        };
+        check_step(api, &pending.plan, step)
+            .wrap_err_with(|| format!("precheck {}", step.label()))?;
+        pending.attempted += 1;
+        store.save(state)?;
+        let plan = &state
+            .pending
+            .as_ref()
+            .ok_or_else(|| eyre!("missing active rotation"))?
+            .plan;
+        let step = &plan.steps[index];
+        log::info!("applying {}", step.label());
+        if matches!(step, Step::WaitForNode) {
+            wait_for_node(api, plan, started, stopping)?;
+        } else {
+            change_step(api, plan, step, false)
+                .wrap_err_with(|| format!("apply {}", step.label()))?;
+        }
+    }
+}
+
+fn recover(store: &Store, api: &Api, state: &mut State) -> Result<()> {
+    while let Some(pending) = &state.pending {
+        if pending.attempted == 0 {
+            break;
+        }
+        let index = pending.attempted - 1;
+        let step = &pending.plan.steps[index];
+        log::warn!("rolling back {}", step.label());
+        change_step(api, &pending.plan, step, true)
+            .wrap_err_with(|| format!("roll back {}", step.label()))?;
+        state
+            .pending
+            .as_mut()
+            .ok_or_else(|| eyre!("missing active rotation"))?
+            .attempted = index;
+        store.save(state)?;
+    }
+    state.pending = None;
+    store.save(state)?;
+    log::info!("rollback completed");
+    Ok(())
+}
+
+fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
+    match step {
+        Step::Api {
+            resource,
+            uuid,
+            fields,
+        } => {
+            let current = api_fields(api, plan, *resource, *uuid, &fields.before)?;
+            ensure!(
+                current == fields.before,
+                "{} changed since preflight",
+                resource.label()
+            );
+        }
+        Step::File { path, contents, .. } => {
+            let (resolved, current) = linux::managed_file(path)?;
+            ensure!(
+                resolved == *path && current == contents.before,
+                "{} changed since preflight",
+                path.display()
+            );
+        }
+        Step::Firewall { rule, add } => {
+            let rules = linux::ufw_rules()?;
+            if *add {
+                rule.ensure_additive(&rules)?;
+            }
+            ensure!(
+                rule.present(&rules) != *add,
+                "UFW rules changed since preflight"
+            );
+        }
+        Step::RestartContainer { .. } | Step::WaitForNode => (),
+    }
+    Ok(())
+}
+
+fn change_step(api: &Api, plan: &Plan, step: &Step, reverse: bool) -> Result<()> {
+    match step {
+        Step::Api {
+            resource,
+            uuid,
+            fields,
+        } => {
+            let (from, to) = order(fields, reverse);
+            let current = api_fields(api, plan, *resource, *uuid, from)?;
+            if current == *to {
+                return Ok(());
+            }
+            ensure!(
+                current == *from,
+                "{} conflicts with the rotation journal",
+                resource.label()
+            );
+            let mut payload = to.clone();
+            payload["uuid"] = json!(uuid);
+            api.patch(resource.path(), &payload)?;
+            ensure!(
+                api_fields(api, plan, *resource, *uuid, to)? == *to,
+                "Remnawave {} update did not persist the requested fields",
+                resource.label()
+            );
+        }
+        Step::File {
+            path,
+            contents,
+            reload,
+        } => {
+            let (from, to) = order(contents, reverse);
+            let (resolved, current) = linux::managed_file(path)?;
+            ensure!(
+                resolved == *path && (current == *from || current == *to),
+                "{} conflicts with the rotation journal",
+                path.display()
+            );
+            if current != *to {
+                linux::write_atomic(path, to.as_bytes(), Some(&fs::metadata(path)?))
+                    .wrap_err_with(|| format!("replace {}", path.display()))?;
+            }
+            // Repeat reload on recovery even if the file was already restored before a crash.
+            match reload {
+                FileReload::Nginx { restart } => {
+                    linux::command("nginx", &["-t", "-q"])?;
+                    linux::command(
+                        "systemctl",
+                        &[if *restart { "restart" } else { "reload" }, "nginx.service"],
+                    )?;
+                }
+                FileReload::Ufw => {
+                    linux::command("ufw", &["reload"])?;
+                }
+            }
+        }
+        Step::Firewall { rule, add } => {
+            let desired = *add != reverse;
+            let rules = linux::ufw_rules()?;
+            if desired {
+                rule.ensure_additive(&rules)?;
+            }
+            if rule.present(&rules) != desired {
+                rule.change(desired, false)?;
+                ensure!(
+                    rule.present(&linux::ufw_rules()?) == desired,
+                    "UFW rule did not reach the requested state"
+                );
+            }
+        }
+        Step::RestartContainer { name } if !reverse => {
+            linux::docker(&["restart", "--time", "15", "--", name])?;
+            linux::docker_check(name)?;
+            api.restart_node(plan.node)?;
+        }
+        Step::RestartContainer { .. } | Step::WaitForNode => (),
+    }
+    Ok(())
+}
+
+fn api_fields(
+    api: &Api,
+    plan: &Plan,
+    resource: Resource,
+    uuid: Uuid,
+    fields: &Value,
+) -> Result<Value> {
+    let current: Value = api.get(&format!("{}/{uuid}", resource.path()))?;
+    ensure!(
+        current["uuid"] == json!(uuid),
+        "API returned an unexpected {} UUID",
+        resource.label()
+    );
+    match resource {
+        Resource::Profile => {
+            let nodes = current["nodes"]
+                .as_array()
+                .ok_or_else(|| eyre!("missing attached profile nodes"))?;
+            ensure!(
+                nodes.len() == 1 && nodes[0]["uuid"] == json!(plan.node),
+                "profile is no longer dedicated to this node"
+            );
+        }
+        Resource::Node => {
+            ensure!(
+                current.pointer("/configProfile/activeConfigProfileUuid")
+                    == Some(&json!(plan.profile)),
+                "node profile changed since preflight"
+            );
+        }
+        Resource::Host => {
+            ensure!(
+                current.pointer("/inbound/configProfileUuid") == Some(&json!(plan.profile)),
+                "host profile changed since preflight"
+            );
+        }
+    }
+    let fields = fields
+        .as_object()
+        .ok_or_else(|| eyre!("expected object in API rotation state"))?;
+    let mut selected = serde_json::Map::new();
+    for key in fields.keys() {
+        selected.insert(
+            key.clone(),
+            current
+                .get(key)
+                .ok_or_else(|| eyre!("API response omitted a required {} field", resource.label()))?
+                .clone(),
+        );
+    }
+    Ok(Value::Object(selected))
+}
+
+fn wait_for_node(api: &Api, plan: &Plan, started: Instant, stopping: &AtomicBool) -> Result<()> {
+    let wait_since = Instant::now();
+    let route = format!("nodes/{}", plan.node);
+    let fresh_core = plan.steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::Api {
+                resource: Resource::Profile,
+                ..
+            } | Step::RestartContainer { .. }
+        )
+    });
+    while wait_since.elapsed() < NODE_TIMEOUT {
+        ensure!(
+            !stopping.load(Ordering::Relaxed),
+            "stop requested while waiting for the node"
+        );
+        if let Some(ip) = plan.new_ipv4 {
+            ensure!(
+                linux::local_ipv4(&plan.interface)?.contains(&ip),
+                "selected IPv4 disappeared from the interface"
+            );
+        }
+        if let Ok(node) = api.get::<Node>(&route) {
+            let booted_recently = node
+                .xray_uptime
+                .is_some_and(|seconds| seconds > 0 && seconds <= started.elapsed().as_secs() + 3);
+            if node.uuid == plan.node
+                && node.config_profile.active_config_profile_uuid == Some(plan.profile)
+                && node.address == plan.address
+                && !node.is_disabled
+                && node.is_connected
+                && !node.is_connecting
+                && (!fresh_core || booted_recently)
+            {
+                return Ok(());
+            }
+        }
+        pause(Duration::from_secs(3), stopping);
+    }
+    Err(eyre!(
+        "Remnawave did not report the node ready within {} seconds",
+        NODE_TIMEOUT.as_secs()
+    ))
+}
+
+fn order<T>(change: &Change<T>, reverse: bool) -> (&T, &T) {
+    if reverse {
+        (&change.after, &change.before)
+    } else {
+        (&change.before, &change.after)
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn pause(duration: Duration, stopping: &AtomicBool) {
+    let started = Instant::now();
+    while !stopping.load(Ordering::Relaxed) {
+        let remaining = duration.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_secs(1)));
+    }
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=Remnawave node rotation agent
+Wants=network-online.target
+After=network-online.target docker.service nginx.service ufw.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+StateDirectory=sagent
+StateDirectoryMode=0700
+WorkingDirectory=/etc/sagent
+ExecStart=/usr/local/bin/sagent serve --config /etc/sagent/sagent.toml --env-file /etc/sagent/sagent.env
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=5min
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -48,6 +48,10 @@ pub struct Node {
     pub address: String,
     pub is_connected: bool,
     pub is_disabled: bool,
+    #[cfg(target_os = "linux")]
+    pub is_connecting: bool,
+    #[cfg(target_os = "linux")]
+    pub xray_uptime: Option<u64>,
     pub config_profile: ActiveProfile,
 }
 
@@ -148,6 +152,26 @@ impl Api {
             health.is_object(),
             "Remnawave returned an invalid health response"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn base(&self) -> &str {
+        self.base.as_str()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request(Method::PATCH, path, Some(body))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn restart_node(&self, uuid: Uuid) -> Result<()> {
+        let _: Value = self.request(
+            Method::POST,
+            &format!("nodes/{uuid}/actions/restart"),
+            Some(&serde_json::json!({"forceRestart": true})),
+        )?;
         Ok(())
     }
 

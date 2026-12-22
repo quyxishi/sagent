@@ -5,11 +5,11 @@
 use std::{
     fmt::Debug,
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
 };
 
 use chrono::Local;
-use colored::{Color, Colorize};
+use colored::Color;
 
 macro_rules! std_chain_impl {
     ($sink:ident, $sink_type:ty, $sink_enum:expr) => {
@@ -33,10 +33,11 @@ macro_rules! std_chain_impl {
 
         impl From<$sink_type> for Chain {
             fn from(value: $sink_type) -> Self {
+                let colored = value.is_terminal();
                 $sink_enum($sink {
                     stream: value,
                     line_separator: "\n",
-                    colored: true,
+                    colored,
                 })
             }
         }
@@ -199,7 +200,12 @@ impl Dispatcher {
 
     #[inline]
     fn format_msg(record: &log::Record, colored: ColorMode) -> String {
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let level: log::Level = record.level();
+        let module = record.module_path().unwrap_or_default();
+        if !colored {
+            return format!("{timestamp} {level} [{module}] {}", record.args());
+        }
         let level_color: Color = match level {
             log::Level::Error => Color::BrightRed,
             log::Level::Warn => Color::BrightYellow,
@@ -208,20 +214,12 @@ impl Dispatcher {
             log::Level::Trace => Color::BrightCyan,
         };
 
-        let _fmt: String = format!(
-            "\x1b[2m{}\x1b[0m \x1b[1;{}m{}\x1b[0m [{}] {}",
-            Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+        format!(
+            "\x1b[2m{timestamp}\x1b[0m \x1b[1;{}m{}\x1b[0m [{module}] {}",
             level_color.to_fg_str(),
             level.as_str().chars().next().unwrap(),
-            record.module_path().unwrap_or_default(),
             record.args()
-        );
-
-        if colored {
-            _fmt
-        } else {
-            (&*_fmt).clear().to_string()
-        }
+        )
     }
 
     #[inline]

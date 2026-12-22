@@ -6,21 +6,22 @@ cycle_interval = "4h"
 interface = "ens3"
 
 [networking.cycle_ipv4]
-enabled = true # if no IPv4 remaning to cycle, log warning and proceed without IPv4 cycle
+enabled = true # log a warning and continue without an IPv4 change if no alternate address is available
 method = "round-robin" # round-robin or random
 node_access = "send-through" # direct or send-through
 reserved_send_through_ipv4 = "192.0.2.35" # excluded from inbound address selection
 reserved_send_through_ipv4_fallback_behaviour = "use-cycle-ip" # use-cycle-ip or suppress
 send_through_outbound_tags = ["direct"] # only these Xray outbounds have sendThrough changed
 ufw_cycle_enabled = true
-ufw_cycle_rules = [ # check for rule existence is not needed, ufw simply says "Skipping adding existing rule" and throws 0 status code
+ufw_cycle_rules = [
     "limit proto tcp to {cycle_ipv4} port 60874 comment 'ssh'",
     "allow proto tcp to {cycle_ipv4} port 80",
     "allow proto tcp to {cycle_ipv4} port 443",
     "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 45876 comment 'beszel-agent'",
     "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 3002 comment 'rwnode'"
 ]
-ufw_cycle_icmp_echo_restrict_enabled = true # patches `/etc/ufw/before.rules` so cycle-IPv4 is only who responding to ICMP packets: `-A ufw-before-input -p icmp --icmp-type echo-request -d {cycle_ipv4} -j ACCEPT` (must work when no `-d` is specified and when old address specified), if file is missing => validation error
+ufw_cycle_icmp_echo_restrict_enabled = true # scope the IPv4 echo-request ACCEPT rule to the selected address
+# ufw_before_rules_path = "/etc/ufw/before.rules"
 
 [remnawave]
 config_profile_uuid = "339671c4-e9ca-48be-baf9-e97eca705254"
@@ -48,5 +49,5 @@ restart_remnanode_container_enabled = true
 restart_remnanode_container_name = "remnanode"
 
 [nginx]
-sni_stream_map_path = "/etc/nginx/stream.d/sni-map.conf" # validation pre-checks needed at sagent start: file is exists, current sagent-user have permissions to read&write, listed domains matches with latest fetched server configuration and so on..
+sni_stream_map_path = "/etc/nginx/stream.d/sni-map.conf" # active nginx stream map include
 reload_action = "reload" # reload or restart
