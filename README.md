@@ -50,7 +50,7 @@ journalctl -u sagent.service -f
 
 The daemon preflights on startup and first rotates after `cycle_interval` has elapsed. The schedule persists across restarts. To run immediately, stop the service and run `sudo /usr/local/bin/sagent once --config /etc/sagent/sagent.toml --env-file /etc/sagent/sagent.env`, then start the service again. If a transaction is already pending, `once` recovers it and exits.
 
-Logs include a readable message followed by `key=value` fields. The `step` and `operation` fields match across planning, execution, and recovery. Interactive terminals emphasize the message and dim the fields. Set `NO_COLOR=1` for plain terminal output. Under systemd, `journalctl` handles coloring by log priority.
+Logs include a readable message followed by `key=value` fields. The `step` and `operation` fields match across planning, execution, and recovery. Interactive terminals emphasize the message and dim the fields. Set `NO_COLOR=1` for plain terminal output. Under systemd, `journalctl` handles coloring by log priority. See the [complete rotation log example](docs/rotation-log-example.html) for both views.
 
 ## Preflight and recovery
 
