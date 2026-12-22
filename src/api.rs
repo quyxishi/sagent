@@ -3,7 +3,7 @@ use std::time::Duration;
 use eyre::{Result, ensure, eyre};
 use reqwest::{
     Method,
-    blocking::Client,
+    blocking::{Client, Response},
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -108,12 +108,7 @@ impl Api {
         })
     }
 
-    fn request<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<T> {
+    fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
         let url = self
             .base
             .join(path)
@@ -135,8 +130,17 @@ impl Api {
             "Remnawave {method} {path}: HTTP {}",
             response.status()
         );
+        Ok(response)
+    }
+
+    fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T> {
         // Remnawave error bodies and profile decoder errors can contain private keys.
-        response
+        self.send(method.clone(), path, body)?
             .json::<Envelope<T>>()
             .map(|envelope| envelope.response)
             .map_err(|_| eyre!("Remnawave {method} {path}: invalid response envelope"))
@@ -167,7 +171,7 @@ impl Api {
 
     #[cfg(target_os = "linux")]
     pub fn restart_node(&self, uuid: Uuid) -> Result<()> {
-        let _: Value = self.request(
+        self.send(
             Method::POST,
             &format!("nodes/{uuid}/actions/restart"),
             Some(&serde_json::json!({"forceRestart": true})),
@@ -245,5 +249,77 @@ impl Api {
             node,
             hosts,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use super::*;
+
+    fn restart_against(status: &str) -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let settings = ApiSettings {
+            base: format!("http://{}/api/", listener.local_addr()?).parse()?,
+            token: "test-token".into(),
+            watchdog: Duration::from_secs(1),
+        };
+        let api = Api::new(&settings)?;
+        let node = Uuid::nil();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line,
+                    format!("POST /api/nodes/{node}/actions/restart HTTP/1.1\r\n")
+                );
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body, serde_json::json!({"forceRestart": true}));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let result = api.restart_node(node);
+            server.join().unwrap();
+            result
+        })
+    }
+
+    #[test]
+    fn restart_accepts_an_empty_202_response() {
+        restart_against("202 Accepted").unwrap();
+    }
+
+    #[test]
+    fn restart_still_rejects_an_http_error() {
+        let error = restart_against("503 Service Unavailable").unwrap_err();
+        assert!(error.to_string().contains("HTTP 503"));
     }
 }
