@@ -55,7 +55,8 @@ fn main() -> Result<(), eyre::Report> {
     };
 
     color_eyre::install()?;
-    elog::install()?;
+    let environment: config::Environment = config::Environment::load(args.env_file.as_deref())?;
+    elog::install(environment.log_level()?)?;
 
     log::info!(
         event = "startup", version = env!("CARGO_PKG_VERSION"), build = env!("CARGO_PKG_PROFILE"),
@@ -68,7 +69,7 @@ fn main() -> Result<(), eyre::Report> {
     );
 
     let cfg: config::Config = config::Config::load(&args.config)?;
-    let settings: config::ApiSettings = config::ApiSettings::load(args.env_file.as_deref())?;
+    let settings: config::ApiSettings = config::ApiSettings::load(&environment)?;
     let api: api::Api = api::Api::new(&settings)?;
     if args.mode != Mode::CheckApi {
         #[cfg(target_os = "linux")]

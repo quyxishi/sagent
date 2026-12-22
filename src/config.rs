@@ -305,7 +305,11 @@ impl RealityCycle {
     }
 }
 
-impl ApiSettings {
+pub struct Environment {
+    values: HashMap<String, String>,
+}
+
+impl Environment {
     pub fn load(env_file: Option<&Path>) -> Result<Self> {
         let mut values: HashMap<String, String> = HashMap::new();
         if let Some(path) = env_file {
@@ -317,10 +321,28 @@ impl ApiSettings {
                 values.insert(key, value);
             }
         }
-        let mut setting =
-            |key: &str| -> Option<String> { env::var(key).ok().or_else(|| values.remove(key)) };
-        let base: String =
-            setting("REMNAWAVE_API_BASE").ok_or_else(|| eyre!("REMNAWAVE_API_BASE is required"))?;
+        Ok(Self { values })
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        env::var(key).ok().or_else(|| self.values.get(key).cloned())
+    }
+
+    pub fn log_level(&self) -> Result<log::LevelFilter> {
+        let Some(value) = self.get("LOG_LEVEL") else {
+            return Ok(log::LevelFilter::Trace);
+        };
+        value.trim().parse().map_err(|_| {
+            eyre!("invalid LOG_LEVEL (expected off, error, warn, info, debug, or trace)")
+        })
+    }
+}
+
+impl ApiSettings {
+    pub fn load(environment: &Environment) -> Result<Self> {
+        let base: String = environment
+            .get("REMNAWAVE_API_BASE")
+            .ok_or_else(|| eyre!("REMNAWAVE_API_BASE is required"))?;
         let mut base: reqwest::Url =
             reqwest::Url::parse(&base).map_err(|_| eyre!("invalid REMNAWAVE_API_BASE"))?;
         let loopback: bool = base.host_str().is_some_and(|host: &str| {
@@ -342,16 +364,20 @@ impl ApiSettings {
         );
         let path: String = format!("{}/", base.path().trim_end_matches('/'));
         base.set_path(&path);
-        let token: String = setting("REMNAWAVE_API_TOKEN")
+        let token: String = environment
+            .get("REMNAWAVE_API_TOKEN")
             .filter(|token: &String| !token.trim().is_empty())
             .ok_or_else(|| eyre!("REMNAWAVE_API_TOKEN is required"))?;
         ensure!(
             token.bytes().all(|byte: u8| byte.is_ascii_graphic()),
             "invalid API bearer token"
         );
-        let watchdog: Duration =
-            positive_duration(&setting("REMNAWAVE_API_WATCHDOG").unwrap_or_else(|| "5m".into()))
-                .wrap_err("invalid REMNAWAVE_API_WATCHDOG")?;
+        let watchdog: Duration = positive_duration(
+            &environment
+                .get("REMNAWAVE_API_WATCHDOG")
+                .unwrap_or_else(|| "5m".into()),
+        )
+        .wrap_err("invalid REMNAWAVE_API_WATCHDOG")?;
         Ok(Self {
             base,
             token,

@@ -52,6 +52,8 @@ The daemon preflights on startup and first rotates after `cycle_interval` has el
 
 Logs include a readable message followed by `key=value` fields. The `step` and `operation` fields match across planning, execution, and recovery. Interactive terminals emphasize the message and dim the fields. Set `NO_COLOR=1` for plain terminal output. Under systemd, `journalctl` handles coloring by log priority. See the [complete rotation log example](docs/rotation-log-example.html) for both views.
 
+Set `LOG_LEVEL=info` to see rotation progress or `debug` to include routine step timings. Use `trace` for maximum verbosity, `warn` or `error` for quieter output, or `off` to disable log records. The process environment takes precedence over `--env-file`. If neither sets a level, sagent uses `trace`.
+
 ## Preflight and recovery
 
 ```powershell

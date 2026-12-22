@@ -8,7 +8,7 @@ use chrono::Local;
 use colored::Color;
 use log::kv::{self, Key, Value, VisitSource};
 
-pub fn install() -> Result<(), log::SetLoggerError> {
+pub fn install(level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
     let stdout: io::Stdout = io::stdout();
     let colored: bool = stdout.is_terminal()
         && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
@@ -17,8 +17,9 @@ pub fn install() -> Result<(), log::SetLoggerError> {
         stdout,
         colored,
         journal: journal_stdout(),
+        level,
     }))?;
-    log::set_max_level(log::LevelFilter::Trace);
+    log::set_max_level(level);
     Ok(())
 }
 
@@ -26,6 +27,7 @@ struct StdoutLogger {
     stdout: io::Stdout,
     colored: bool,
     journal: bool,
+    level: log::LevelFilter,
 }
 
 #[cfg(target_os = "linux")]
@@ -82,7 +84,7 @@ fn single_line(args: fmt::Arguments<'_>) -> String {
 
 impl log::Log for StdoutLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
+        metadata.level() <= self.level && metadata.target().starts_with(env!("CARGO_CRATE_NAME"))
     }
 
     fn log(&self, record: &log::Record) {
@@ -141,6 +143,24 @@ impl log::Log for StdoutLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use log::Log;
+
+    #[test]
+    fn verbosity_filters_direct_log_records() {
+        let logger: StdoutLogger = StdoutLogger {
+            stdout: io::stdout(),
+            colored: false,
+            journal: false,
+            level: log::LevelFilter::Info,
+        };
+        for (level, expected) in [(log::Level::Info, true), (log::Level::Debug, false)] {
+            let record: log::Record<'_> = log::Record::builder()
+                .level(level)
+                .target("sagent::service")
+                .build();
+            assert_eq!(logger.enabled(record.metadata()), expected);
+        }
+    }
 
     #[test]
     fn structured_values_with_spaces_or_control_characters_stay_on_one_line() {
