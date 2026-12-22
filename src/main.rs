@@ -58,6 +58,8 @@ fn main() -> Result<(), eyre::Report> {
     elog::install()?;
 
     log::info!(
+        event = "startup", version = env!("CARGO_PKG_VERSION"), build = env!("CARGO_PKG_PROFILE"),
+        compiler = env!("CARGO_PKG_RUSTC_VERSION");
         "{} v{}-{} via {}",
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
@@ -95,13 +97,17 @@ fn main() -> Result<(), eyre::Report> {
     api.health()?;
     let snapshot: api::Snapshot = api.snapshot(&cfg)?;
     log::info!(
-        "check-api passed for profile {}, node {}, and {} visible hosts",
+        event = "api_check_passed", profile:% = snapshot.profile.uuid, node:% = snapshot.node.uuid,
+        visible_hosts = snapshot.hosts.len();
+        "API check passed for profile {}, node {}, and {} visible hosts",
         snapshot.profile.uuid,
         snapshot.node.uuid,
         snapshot.hosts.len()
     );
     log::info!(
-        "cycle interval {} and API watchdog {}",
+        event = "schedule_configured", cycle_interval_s = cfg.cycle_interval.as_secs(),
+        watchdog_interval_s = settings.watchdog.as_secs();
+        "Configured a {} cycle interval and a {} API watchdog",
         humantime::format_duration(cfg.cycle_interval),
         humantime::format_duration(settings.watchdog)
     );

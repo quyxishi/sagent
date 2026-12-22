@@ -2,7 +2,17 @@ use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
     path::PathBuf,
+    time::Duration,
 };
+
+pub const NODE_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub enum StepEvent<'a> {
+    Planned,
+    Started,
+    Completed(Duration),
+    Failed(&'a eyre::Report),
+}
 
 use eyre::{Result, ensure, eyre};
 use rand::seq::IndexedRandom;
@@ -92,6 +102,90 @@ impl Step {
             Self::Firewall { add: false, .. } => "remove UFW rule",
             Self::RestartContainer { .. } => "restart Docker container",
             Self::WaitForNode => "wait for Remnawave node",
+        }
+    }
+
+    fn log_details(&self, plan: &Plan) -> (&'static str, String, Vec<(&'static str, String)>) {
+        match self {
+            Self::Api {
+                resource,
+                uuid,
+                fields,
+            } => {
+                let changed: String = fields
+                    .after
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|fields| fields.keys().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    "remnawave_update",
+                    format!("Updating Remnawave {} {uuid} ({changed})", resource.label()),
+                    vec![
+                        ("resource", resource.label().into()),
+                        ("uuid", uuid.to_string()),
+                        ("fields", changed),
+                    ],
+                )
+            }
+            Self::File { path, reload, .. } => {
+                let (operation, description, reload_action) = match reload {
+                    FileReload::Nginx { restart: true } => (
+                        "nginx_map_update",
+                        "Updating nginx SNI map and restarting nginx",
+                        "restart",
+                    ),
+                    FileReload::Nginx { restart: false } => (
+                        "nginx_map_update",
+                        "Updating nginx SNI map and reloading nginx",
+                        "reload",
+                    ),
+                    FileReload::Ufw => (
+                        "ufw_icmp_restrict",
+                        "Updating ICMP echo restriction and reloading UFW",
+                        "reload",
+                    ),
+                };
+                (
+                    operation,
+                    description.into(),
+                    vec![
+                        ("path", path.display().to_string()),
+                        ("reload", reload_action.into()),
+                    ],
+                )
+            }
+            Self::Firewall { rule, add } => {
+                let (action, fields) = rule.log_details();
+                if *add {
+                    (
+                        "ufw_rule_add",
+                        format!("Adding UFW rule to {action}"),
+                        fields,
+                    )
+                } else {
+                    (
+                        "ufw_rule_remove",
+                        format!("Removing UFW rule configured to {action}"),
+                        fields,
+                    )
+                }
+            }
+            Self::RestartContainer { name } => (
+                "docker_restart",
+                format!("Restarting Docker container {name}"),
+                vec![("container", name.clone())],
+            ),
+            Self::WaitForNode => (
+                "node_wait",
+                format!("Waiting for Remnawave node {}", plan.node),
+                vec![
+                    ("node", plan.node.to_string()),
+                    ("address", plan.address.clone()),
+                    ("timeout_s", NODE_TIMEOUT.as_secs().to_string()),
+                ],
+            ),
         }
     }
 }
@@ -334,15 +428,91 @@ impl Plan {
     }
 
     pub fn summary(&self) {
+        let steps: usize = self.steps.len();
+        let profile: Uuid = self.profile;
+        let node: Uuid = self.node;
         if let Some(ip) = self.new_ipv4 {
-            log::info!("planned IPv4 {}", ip);
+            log::info!(
+                event = "rotation_planned", steps, interface = self.interface.as_str(),
+                ipv4:% = ip, node:%, profile:%;
+                "Planned {steps} steps to rotate {} to {ip}", self.interface
+            );
+        } else if steps == 0 {
+            log::info!(event = "rotation_planned", steps, node:%, profile:%; "No rotation changes planned");
+        } else {
+            log::info!(
+                event = "rotation_planned", steps, node:%, profile:%;
+                "Planned {steps} rotation steps for node {node}"
+            );
         }
-        for step in &self.steps {
-            log::info!("planned {}", step.label());
+        for index in 0..steps {
+            self.log_step(index, "plan", StepEvent::Planned, module_path!());
         }
-        if self.steps.is_empty() {
-            log::info!("no changes planned");
-        }
+    }
+
+    pub fn log_step(&self, index: usize, phase: &str, status: StepEvent<'_>, module: &str) {
+        use log::Level;
+
+        let step: &Step = &self.steps[index];
+        let is_wait: bool = matches!(step, Step::WaitForNode);
+        let (operation, description, details) = step.log_details(self);
+        let mut extra = None;
+        let (event, level, message) = match status {
+            StepEvent::Planned => (
+                "step_planned",
+                Level::Info,
+                format!("Planned step ({description})"),
+            ),
+            StepEvent::Started if phase == "rollback" => (
+                "step_started",
+                Level::Warn,
+                format!("Rolling back step ({description})"),
+            ),
+            StepEvent::Started => ("step_started", Level::Info, description),
+            StepEvent::Completed(elapsed) => {
+                extra = Some(("elapsed_ms", elapsed.as_millis().to_string()));
+                if is_wait && phase != "rollback" {
+                    (
+                        "step_completed",
+                        Level::Info,
+                        format!("Remnawave node ready after {:.1}s", elapsed.as_secs_f64()),
+                    )
+                } else {
+                    (
+                        "step_completed",
+                        Level::Debug,
+                        format!("Completed step ({description})"),
+                    )
+                }
+            }
+            StepEvent::Failed(error) => {
+                extra = Some(("error", format!("{error:#}")));
+                (
+                    "step_failed",
+                    Level::Error,
+                    format!("Step failed during {phase} ({description})"),
+                )
+            }
+        };
+        let fields: Vec<(&str, String)> = [
+            ("event", event.to_string()),
+            ("phase", phase.to_string()),
+            ("step", format!("{}/{}", index + 1, self.steps.len())),
+            ("operation", operation.to_string()),
+        ]
+        .into_iter()
+        .chain(details)
+        .chain(extra)
+        .collect();
+        log::logger().log(
+            &log::Record::builder()
+                .level(level)
+                .target(module)
+                .module_path(Some(module))
+                .args(format_args!("{message}"))
+                .key_values(&fields)
+                .build(),
+        );
     }
 }
 
@@ -364,7 +534,10 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
             .or_insert_with(|| linux::local_matches(endpoint, &addresses));
         if matches.len() != 1 {
             log::warn!(
-                "skipping IPv4 cycle because an existing endpoint does not resolve uniquely to the configured interface"
+                event = "ipv4_cycle_skipped", reason = "endpoint_resolution",
+                endpoint = endpoint.as_str(), interface = cfg.networking.interface.as_str(),
+                matched_ipv4s = matches.len();
+                "Skipping IPv4 cycle because {endpoint} matches {} addresses on {}", matches.len(), cfg.networking.interface
             );
             return Ok(None);
         }
@@ -372,7 +545,9 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
     }
     if all_current.len() != 1 {
         log::warn!(
-            "skipping IPv4 cycle because configured endpoints use different current IPv4 addresses"
+            event = "ipv4_cycle_skipped", reason = "endpoint_address_mismatch",
+            interface = cfg.networking.interface.as_str(), distinct_ipv4s = all_current.len();
+            "Skipping IPv4 cycle because configured endpoints use {} different IPv4 addresses", all_current.len()
         );
         return Ok(None);
     }
@@ -390,7 +565,8 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
                 .contains(&current)
         {
             log::warn!(
-                "skipping IPv4 cycle because host {} also uses the current address",
+                event = "ipv4_cycle_skipped", reason = "shared_address", host:% = host.uuid, ipv4:% = current;
+                "Skipping IPv4 cycle because host {} also uses {current}",
                 host.uuid
             );
             return Ok(None);
@@ -410,7 +586,9 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
     };
     let Some(&next): Option<&Ipv4Addr> = next else {
         log::warn!(
-            "no alternate IPv4 available on {}; continuing without IPv4 changes",
+            event = "ipv4_cycle_skipped", reason = "no_alternate_address", ipv4:% = current,
+            interface = cfg.networking.interface.as_str();
+            "No alternate IPv4 available on {}. Continuing without an IPv4 change",
             cfg.networking.interface
         );
         return Ok(None);
@@ -425,7 +603,13 @@ fn select_ip(cfg: &Config, snapshot: &Snapshot) -> Result<Option<IpChoice>> {
                 Some(reserved)
             } else {
                 log::warn!(
-                    "reserved send-through IPv4 is absent from {}; applying configured fallback",
+                    event = "ipv4_egress_fallback", reserved_ipv4:% = reserved,
+                    interface = cfg.networking.interface.as_str(),
+                    fallback = match network.reserved_send_through_ipv4_fallback_behaviour {
+                        IpFallback::UseCycleIp => "use-cycle-ip",
+                        IpFallback::Suppress => "suppress",
+                    };
+                    "Reserved send-through IPv4 {reserved} is absent from {}. Applying the configured fallback",
                     cfg.networking.interface
                 );
                 match network.reserved_send_through_ipv4_fallback_behaviour {

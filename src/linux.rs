@@ -374,6 +374,28 @@ pub struct UfwRule {
 }
 
 impl UfwRule {
+    pub(crate) fn log_details(&self) -> (String, Vec<(&'static str, String)>) {
+        let protocol: String = self.protocol.to_ascii_uppercase();
+        let source: &str = if self.source == "any" {
+            "any source"
+        } else {
+            &self.source
+        };
+        (
+            format!(
+                "{} {protocol} from {source} to {}:{}",
+                self.action, self.destination, self.port
+            ),
+            vec![
+                ("action", self.action.clone()),
+                ("protocol", self.protocol.clone()),
+                ("source", self.source.clone()),
+                ("destination", self.destination.to_string()),
+                ("port", self.port.to_string()),
+            ],
+        )
+    }
+
     pub fn from_template(template: &str, ip: Ipv4Addr) -> Result<Self> {
         let mut tokens: Vec<String> =
             shell_words::split(template).map_err(|_| eyre!("invalid UFW rule template quoting"))?;
