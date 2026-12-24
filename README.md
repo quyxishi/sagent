@@ -153,9 +153,9 @@ A panel outage pauses both new rotations and recovery. `REMNAWAVE_API_WATCHDOG` 
 
 Copy [`.env.example`](/.env.example) to `.env` and supply a read-only token. For local development, `check-api` accepts HTTP on loopback and checks the configuration, API reachability and Remnawave associations without running Linux preflight checks.
 
-```powershell
-$env:REMNAWAVE_API_BASE = 'http://localhost:8081/api'
-cargo run --locked -- check-api --env-file .env
+```shell
+REMNAWAVE_API_BASE=http://localhost:8081/api \
+  cargo run --locked -- check-api --env-file .env
 ```
 
 ### Tests
