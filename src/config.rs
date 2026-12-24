@@ -451,8 +451,10 @@ fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duratio
 }
 
 fn positive_duration(input: &str) -> Result<Duration> {
-    let duration: Duration = humantime::parse_duration(input)
-        .map_err(|_| eyre!("expected a duration such as 4h or 5m"))?;
+    let duration: Duration =
+        parse_duration(input).ok_or_else(|| eyre!("expected a duration such as 4h or 5m"))?;
+
+    // *
 
     ensure!(
         duration >= Duration::from_secs(1) && duration <= Duration::from_secs(366 * 86400),
@@ -461,6 +463,94 @@ fn positive_duration(input: &str) -> Result<Duration> {
 
     Ok(duration)
 }
+
+fn parse_duration(mut input: &str) -> Option<Duration> {
+    if input == "0" {
+        return Some(Duration::ZERO);
+    }
+
+    input = input.trim();
+    let mut total: Duration = Duration::ZERO;
+
+    loop {
+        let unit_start: usize = input.find(|ch: char| ch.is_ascii_alphabetic() || ch == 'µ')?;
+        let (number, unit_and_rest) = input.split_at(unit_start);
+        let unit_end: usize = unit_and_rest
+            .find(|ch: char| !ch.is_ascii_alphabetic() && ch != 'µ')
+            .unwrap_or(unit_and_rest.len());
+        let (unit, rest) = unit_and_rest.split_at(unit_end);
+
+        // Keep the fixed-length units used by existing configuration files.
+        let unit: Duration = match unit {
+            "nanos" | "nsec" | "ns" => Duration::from_nanos(1),
+            "usec" | "us" | "µs" => Duration::from_micros(1),
+            "millis" | "msec" | "ms" => Duration::from_millis(1),
+            "seconds" | "second" | "secs" | "sec" | "s" => Duration::from_secs(1),
+            "minutes" | "minute" | "min" | "mins" | "m" => Duration::from_secs(60),
+            "hours" | "hour" | "hr" | "hrs" | "h" => Duration::from_secs(3_600),
+            "days" | "day" | "d" => Duration::from_secs(86_400),
+            "weeks" | "week" | "wk" | "wks" | "w" => Duration::from_secs(604_800),
+            "months" | "month" | "M" => Duration::from_secs(2_630_016),
+            "years" | "year" | "yr" | "yrs" | "y" => Duration::from_secs(31_557_600),
+            _ => return None,
+        };
+
+        let number: String = number
+            .chars()
+            .filter(|ch: &char| !ch.is_whitespace())
+            .collect();
+        let (whole, fraction) = number
+            .split_once('.')
+            .map_or((number.as_str(), None), |(whole, fraction)| {
+                (whole, Some(fraction))
+            });
+        let whole: u64 = parse_digits(whole)?;
+
+        let seconds: u64 = whole.checked_mul(unit.as_secs())?;
+        let nanos: u64 = whole.checked_mul(u64::from(unit.subsec_nanos()))?;
+        total = total.checked_add(Duration::from_secs(seconds))?;
+        total = total.checked_add(Duration::from_nanos(nanos))?;
+
+        if let Some(fraction) = fraction {
+            if unit == Duration::from_nanos(1) {
+                return None;
+            }
+
+            let numerator: u64 = parse_digits(fraction)?;
+            let denominator: u64 = 10_u64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+
+            // The previous parser required exact fractions and whole seconds for hours and up.
+            let (scale, from_units): (u64, fn(u64) -> Duration) = if unit.as_secs() >= 3_600 {
+                (unit.as_secs(), Duration::from_secs)
+            } else {
+                (u64::try_from(unit.as_nanos()).ok()?, Duration::from_nanos)
+            };
+            let scaled: u64 = numerator.checked_mul(scale)?;
+
+            if !scaled.is_multiple_of(denominator) {
+                return None;
+            }
+
+            total = total.checked_add(from_units(scaled / denominator))?;
+        }
+
+        input = rest.trim_start();
+
+        if input.is_empty() {
+            return Some(total);
+        }
+    }
+}
+
+fn parse_digits(number: &str) -> Option<u64> {
+    if number.bytes().all(|byte: u8| byte.is_ascii_digit()) {
+        return number.parse().ok();
+    }
+
+    None
+}
+
+// *
 
 pub fn dns_name(name: &str) -> bool {
     name.len() <= 253
@@ -504,4 +594,45 @@ fn before_rules_path() -> PathBuf {
 fn linux_absolute(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|path: &str| path.starts_with('/') && !path.contains('\\'))
+}
+
+// *
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_durations_preserve_legacy_units_and_fractions() {
+        for (input, expected) in [
+            ("4h", Duration::from_hours(4)),
+            ("5m", Duration::from_mins(5)),
+            (" 2sec 1.5 hours 3s 12µs ", Duration::new(5_405, 12_000)),
+            ("1M2w", Duration::from_secs(3_839_616)),
+            ("1year", Duration::from_secs(31_557_600)),
+            ("366days", Duration::from_hours(366 * 24)),
+        ] {
+            assert_eq!(positive_duration(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn configured_durations_reject_invalid_or_out_of_range_values() {
+        for input in [
+            "",
+            "0",
+            "999ms",
+            "367d",
+            "366d 1ns",
+            "1.1ns 1s",
+            "1.0001h",
+            "1.s",
+            "-1h",
+            "1h +2m",
+            "1mo",
+            "18446744073709551616s",
+        ] {
+            assert!(positive_duration(input).is_err(), "{input}");
+        }
+    }
 }

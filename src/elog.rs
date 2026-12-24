@@ -2,11 +2,14 @@ use std::{
     env,
     fmt::{self, Write as _},
     io::{self, IsTerminal, Write as _},
+    time::Duration,
 };
 
-use chrono::Local;
 use colored::Color;
+use jiff::{SignedDuration, ZonedDateTime, fmt::strtime};
 use log::kv::{self, Key, Value, VisitSource};
+
+// *
 
 pub fn install(level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
     let stdout: io::Stdout = io::stdout();
@@ -90,6 +93,13 @@ fn single_line(args: fmt::Arguments<'_>) -> String {
     escaped
 }
 
+pub fn format_duration(duration: Duration) -> String {
+    SignedDuration::try_from(duration).map_or_else(
+        |_| format!("{duration:?}"),
+        |duration| format!("{duration:#}"),
+    )
+}
+
 // *
 
 impl log::Log for StdoutLogger {
@@ -102,8 +112,8 @@ impl log::Log for StdoutLogger {
             return;
         }
 
-        let timestamp: chrono::format::DelayedFormat<chrono::format::StrftimeItems<'_>> =
-            Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let timestamp: strtime::Display<'_> =
+            ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f");
         let level: log::Level = record.level();
         let module: &str = record.module_path().unwrap_or_default();
         let message: String = single_line(*record.args());
@@ -163,6 +173,18 @@ mod tests {
     use log::Log;
 
     use super::*;
+
+    #[test]
+    fn local_timestamp_format_has_three_fractional_digits() {
+        let datetime: ZonedDateTime = "2026-03-15T12:34:56.987654321-04:00[America/New_York]"
+            .parse()
+            .unwrap();
+
+        assert_eq!(
+            datetime.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            "2026-03-15 12:34:56.987"
+        );
+    }
 
     #[test]
     fn verbosity_filters_direct_log_records() {

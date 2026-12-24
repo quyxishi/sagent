@@ -131,8 +131,8 @@ fn main() -> Result<(), eyre::Report> {
         event = "schedule_configured", cycle_interval_s = cfg.cycle_interval.as_secs(),
         watchdog_interval_s = settings.watchdog.as_secs();
         "Configured a {} cycle interval and a {} API watchdog",
-        humantime::format_duration(cfg.cycle_interval),
-        humantime::format_duration(settings.watchdog)
+        elog::format_duration(cfg.cycle_interval),
+        elog::format_duration(settings.watchdog)
     );
 
     Ok(())

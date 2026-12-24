@@ -5,13 +5,12 @@ edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
-chrono = "0.4.46"
 clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6.5"
 colored = "3.1.1"
 dotenvy = "0.15.7"
 eyre = "0.6.14"
-humantime = "2.4.0"
+jiff = "1.1.1"
 log = { version = "0.4.35", features = ["kv", "std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1.0.230", features = ["derive"] }

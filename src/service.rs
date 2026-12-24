@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     api::{Api, Node, Snapshot},
     config::Config,
+    elog::format_duration,
     linux::{self, UfwRule},
     plan::{Change, FileReload, NODE_TIMEOUT, Plan, Resource, Step, StepEvent},
 };
@@ -233,7 +234,7 @@ pub fn run(
                     event = "recovery_pending", retry_in_s = watchdog.as_secs(),
                     error:% = format_args!("{error:#}");
                     "Rotation recovery is pending. Retrying in {}",
-                    humantime::format_duration(watchdog)
+                    format_duration(watchdog)
                 );
                 pause(watchdog, &stopping);
                 continue;
@@ -258,7 +259,7 @@ pub fn run(
                             event = "startup_preflight_passed", next_rotation_in_s = due.as_secs(),
                             node:% = plan.node, profile:% = plan.profile;
                             "Startup preflight passed. First rotation is due in {}",
-                            humantime::format_duration(due)
+                            format_duration(due)
                         );
 
                         Ok(())
@@ -273,7 +274,8 @@ pub fn run(
                 log::error!(
                     event = "rotation_paused", retry_in_s = watchdog.as_secs(),
                     error:% = format_args!("{error:#}");
-                    "Rotation paused. Retrying in {}", humantime::format_duration(watchdog)
+                    "Rotation paused. Retrying in {}",
+                    format_duration(watchdog)
                 );
                 pause(watchdog, &stopping);
                 continue;
