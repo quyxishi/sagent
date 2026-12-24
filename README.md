@@ -10,12 +10,11 @@ Install `sagent` directly on the node as a [systemd service](/systemd/sagent.ser
 
 ### Install the latest GitHub release
 
-On **Debian 13**, install the GitHub CLI and sign in with an account that can read this private repository. Skip `gh auth login` if you're already signed in.
+On **Debian 13**, install the required packages.
 
 ```shell
 sudo apt update
-sudo apt install -y ca-certificates gh iproute2
-gh auth login --hostname github.com
+sudo apt install -y ca-certificates curl iproute2 jq
 ```
 
 The following commands detect AMD64 or ARM64, verify the binary against `SHA256SUMS`, and save the matching configuration examples and systemd unit in a new directory.
@@ -30,13 +29,15 @@ The following commands detect AMD64 or ARM64, verify the binary against `SHA256S
   esac
 
   repo=quyxishi/sagent
-  tag=$(gh release view -R "$repo" --json tagName --jq .tagName)
+  tag=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | jq -er .tag_name)
+  download="https://github.com/$repo/releases/download/$tag"
   binary="sagent-linux-$arch"
   mkdir sagent-install
   cd sagent-install
-  gh release download "$tag" -R "$repo" -p "$binary" -p SHA256SUMS
+  curl -fsSLO "$download/$binary"
+  curl -fsSLO "$download/SHA256SUMS"
   grep "  $binary$" SHA256SUMS | sha256sum --check --strict
-  gh release download "$tag" -R "$repo" --archive tar.gz -O source.tar.gz
+  curl -fsSL "https://github.com/$repo/archive/refs/tags/$tag.tar.gz" -o source.tar.gz
   tar -xzf source.tar.gz --strip-components=1 --wildcards \
     '*/sagent.toml' '*/.env.example' '*/systemd/sagent.service'
   sudo install -m 0755 "$binary" /usr/local/bin/sagent
