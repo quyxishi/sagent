@@ -8,19 +8,64 @@
 
 Install `sagent` directly on the node as a [systemd service](/systemd/sagent.service). It runs as root so it can update host files such as the nginx stream map and UFW's `before.rules`.
 
-### Building from source
+### Install the latest GitHub release
 
-On **Debian 13**, you'll need **Rust 1.95+** and `build-essential` for the TLS dependency. Install `ca-certificates` and `iproute2` on the node. From the repository root, build and install the binary and configuration files for a fresh installation.
+On **Debian 13**, install the GitHub CLI and sign in with an account that can read this private repository. Skip `gh auth login` if you're already signed in.
 
 ```shell
-cargo build --release --locked
-sudo install -d -m 0755 /etc/sagent
+sudo apt update
+sudo apt install -y ca-certificates gh iproute2
+gh auth login --hostname github.com
+```
+
+The following commands detect AMD64 or ARM64, verify the binary against `SHA256SUMS`, and save the matching configuration examples and systemd unit in a new directory.
+
+```shell
+(
+  set -eu
+  arch=$(dpkg --print-architecture)
+  case "$arch" in
+    amd64|arm64) ;;
+    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+  esac
+
+  repo=quyxishi/sagent
+  tag=$(gh release view -R "$repo" --json tagName --jq .tagName)
+  binary="sagent-linux-$arch"
+  mkdir sagent-install
+  cd sagent-install
+  gh release download "$tag" -R "$repo" -p "$binary" -p SHA256SUMS
+  grep "  $binary$" SHA256SUMS | sha256sum --check --strict
+  gh release download "$tag" -R "$repo" --archive tar.gz -O source.tar.gz
+  tar -xzf source.tar.gz --strip-components=1 --wildcards \
+    '*/sagent.toml' '*/.env.example' '*/systemd/sagent.service'
+  sudo install -m 0755 "$binary" /usr/local/bin/sagent
+)
+```
+
+After installation, run `cd sagent-install` and continue with [Configure the node](#configure-the-node).
+
+### Build from source instead
+
+From the repository root on **Debian 13**, install the build dependencies and use the same Rust toolchain as CI.
+
+```shell
+sudo apt update
+sudo apt install -y build-essential ca-certificates iproute2 rustup
+rustup toolchain install 1.95.0 --profile minimal
+cargo +1.95.0 build --release --locked
 sudo install -m 0755 target/release/sagent /usr/local/bin/sagent
-sudo install -m 0600 sagent.toml /etc/sagent/sagent.toml
-sudo install -m 0600 .env.example /etc/sagent/sagent.env
 ```
 
 ### Configure the node
+
+For a fresh installation, copy the examples into `/etc/sagent`. Skip this step when upgrading to preserve your settings and API token.
+
+```shell
+sudo install -d -m 0755 /etc/sagent
+sudo install -m 0600 sagent.toml /etc/sagent/sagent.toml
+sudo install -m 0600 .env.example /etc/sagent/sagent.env
+```
 
 > [!WARNING]
 > The [example configuration](/sagent.toml) enables IPv4 cycling, UFW changes, nginx updates and Remnawave Node container restarts. Replace the example addresses, ports and identifiers with your own. Disable anything you don't use.
