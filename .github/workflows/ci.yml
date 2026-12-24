@@ -3,6 +3,7 @@ name: Rust checks
 on:
   push:
     branches: [main]
+    tags: ['**']
   pull_request:
 
 permissions:
@@ -10,6 +11,7 @@ permissions:
 
 jobs:
   linux:
+    if: github.event.deleted != true
     name: ${{ matrix.distro }} / ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -38,3 +40,44 @@ jobs:
         run: cargo +1.95.0 clippy --locked --all-targets -- -D warnings
       - name: Run tests
         run: cargo +1.95.0 test --locked
+
+      - name: Build and smoke-test release binary
+        if: github.ref_type == 'tag' && github.event.created && matrix.distro == 'debian-12'
+        run: |
+          cargo +1.95.0 build --release --locked --bin sagent
+          target/release/sagent --help
+          mv target/release/sagent sagent-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type == 'tag' && github.event.created && matrix.distro == 'debian-12'
+        with:
+          name: sagent-linux-${{ matrix.arch }}
+          path: sagent-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && github.event.created
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sagent-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Generate release notes
+        run: bash .github/release-notes.sh > release-notes.md
+      - name: Publish binaries and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum sagent-linux-amd64 sagent-linux-arm64 > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file ../release-notes.md sagent-linux-amd64 sagent-linux-arm64 SHA256SUMS
