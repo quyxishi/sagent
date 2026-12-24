@@ -3,7 +3,6 @@
 `sagent` rotates Xray VLESS/REALITY private keys, short IDs and server names on a [Remnawave](https://docs.rw/) node. It can also switch the node to another local IPv4 address and update Remnawave Hosts, Xray, nginx and UFW together.
 
 [![Rust Version](https://img.shields.io/badge/rust-1.95%2B-blue?logo=rust)](/Cargo.toml)
-[![Debian](https://img.shields.io/badge/debian-13-blue?logo=debian)](#getting-started)
 
 ## Getting Started
 

@@ -1,53 +1,156 @@
-# Per-node configuration. Verify interface, Docker container and nginx map on the target.
+# sagent configuration for one Remnawave node
+#
+# Replace the example addresses, ports, UUIDs, tags and paths before use.
+# This example enables firewall changes and a container restart. Review both
+# before running "sagent check" with this file and your API environment file.
+# Keep required keys even for disabled features. See docs/configuration.md.
 
+# Time between rotations, from 1 second to 366 days. Units can be combined
+# as in "1h30m". The first rotation waits one interval on a fresh install.
 cycle_interval = "4h"
 
 [networking]
+# Linux interface that already has the candidate IPv4 addresses assigned.
+# The panel must reach the Node management port on every candidate address.
 interface = "ens3"
 
 [networking.cycle_ipv4]
-enabled = true # log a warning and continue without an IPv4 change if no alternate address is available
-method = "round-robin" # round-robin or random
-node_access = "send-through" # direct or send-through
-reserved_send_through_ipv4 = "192.0.2.35" # excluded from inbound address selection
-reserved_send_through_ipv4_fallback_behaviour = "use-cycle-ip" # use-cycle-ip or suppress
-send_through_outbound_tags = ["direct"] # only these Xray outbounds have sendThrough changed
+# Move the Node and listed Hosts together. Disable this to leave addresses,
+# Xray sendThrough and UFW unchanged while still allowing REALITY rotation.
+enabled = true
+
+# "round-robin" advances in numeric order and wraps. "random" picks another
+# eligible address. If none is available, REALITY rotation can still proceed.
+method = "round-robin"
+
+# "direct" sends outbound traffic through the new ingress address.
+# "send-through" keeps outbound traffic on the reserved address below.
+node_access = "send-through"
+
+# Required for "send-through", optional for "direct". When set, this address
+# is excluded from ingress selection in both modes.
+reserved_send_through_ipv4 = "192.0.2.35"
+
+# If the reserved address is missing from the interface, "use-cycle-ip" uses
+# the new ingress address. "suppress" keeps the reserved value and warns.
+reserved_send_through_ipv4_fallback_behaviour = "use-cycle-ip"
+
+# List at least one outbound when cycling IPv4. Each tag must identify one
+# literal Xray outbound in the profile. Only these entries get sendThrough.
+send_through_outbound_tags = ["direct"]
+
+# UFW must be active for either firewall option. Add new rules before the
+# switch and remove equivalent old rules once the Node is ready.
 ufw_cycle_enabled = true
+
+# Supply distinct inbound rules when enabled. Use allow, limit, deny or reject
+# with tcp or udp, a numeric port and the literal destination {cycle_ipv4}.
+# The source and comment are optional. Verify SSH and panel access first.
 ufw_cycle_rules = [
     "limit proto tcp to {cycle_ipv4} port 60874 comment 'ssh'",
     "allow proto tcp to {cycle_ipv4} port 80",
     "allow proto tcp to {cycle_ipv4} port 443",
     "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 45876 comment 'beszel-agent'",
-    "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 3002 comment 'rwnode'"
+    "allow proto tcp from 198.51.100.187 to {cycle_ipv4} port 3002 comment 'rwnode'",
 ]
-ufw_cycle_icmp_echo_restrict_enabled = true # scope the IPv4 echo-request ACCEPT rule to the selected address
+
+# Independently restrict incoming IPv4 pings to the selected address.
+# The ufw-before-input chain needs exactly one echo-request ACCEPT rule.
+# The incoming policy must drop echo requests that miss it.
+ufw_cycle_icmp_echo_restrict_enabled = true
+
+# Optional absolute path. Uncomment to override the default shown here.
 # ufw_before_rules_path = "/etc/ufw/before.rules"
 
 [remnawave]
+# Use a Config Profile dedicated to this Node.
 config_profile_uuid = "339671c4-e9ca-48be-baf9-e97eca705254"
-armed_inbounds_tag = ["NL-NIDX03-INBOUND-IDX00", "NL-NIDX03-INBOUND-IDX01"]
-cycle_ipv4_hosts_uuid = ["fc8777d2-74c6-40f9-aa78-2b793368cdd6", "d7d351eb-0279-49a6-bc34-6743e4b9c7da"] # if we cycle IPv4, corresponding hosts addresses must also be updated
-cycle_ipv4_node_uuid = "a0d5d3b1-3e9f-4512-a8fd-ae35c67dc6a3" # if we cycle IPv4, corresponding node address must also be updated
+
+# The Node UUID is also used for status checks when IPv4 cycling is off.
+cycle_ipv4_node_uuid = "a0d5d3b1-3e9f-4512-a8fd-ae35c67dc6a3"
+
+# Select active VLESS/REALITY inbounds by their exact, unique Xray tags.
+# Use an empty array only when inbound rotation is disabled.
+armed_inbounds_tag = [
+    "NL-NIDX03-INBOUND-IDX00",
+    "NL-NIDX03-INBOUND-IDX01",
+]
+
+# List every Host in this profile that shares the Node's current IPv4.
+# Cycling requires at least one Host. All listed endpoints must resolve to
+# the same single local IPv4, or sagent skips the address change.
+cycle_ipv4_hosts_uuid = [
+    "fc8777d2-74c6-40f9-aa78-2b793368cdd6",
+    "d7d351eb-0279-49a6-bc34-6743e4b9c7da",
+]
 
 [remnawave.cycle_xray_inbounds]
+# Enable the rotation options and the optional container restart below.
+# Clients must refresh their subscriptions after credentials change.
 enabled = true
-reality_short_id_cycle_enabled = true
-reality_short_id_bytes = 8 # Xray-core allows: 1-8 bytes inclusive
+
+# Generate a fresh REALITY private key for each selected inbound.
 reality_private_key_cycle_enabled = true
+
+# Replace each existing short ID with a distinct value. Keep at least one
+# entry in the inbound's shortIds array.
+reality_short_id_cycle_enabled = true
+
+# Size of each short ID in bytes, from 1 to 8. Each byte gives two hex digits.
+reality_short_id_bytes = 8
+
+# Replace the entries in serverNames and matching explicit Host SNI overrides.
+# Hosts that inherit SNI continue to inherit it.
 reality_sni_cycle_enabled = true
-reality_sni_cycle_backend = "nginx-sni-stream" # none or nginx-sni-stream
+
+# "nginx-sni-stream" updates the map in [nginx]. Choose "none" if Xray and
+# its REALITY fallback already handle the generated names directly.
+reality_sni_cycle_backend = "nginx-sni-stream"
+
+# Supply at least one DNS suffix with a dot when SNI rotation is enabled.
+# Each new name combines a generated subdomain with a randomly chosen suffix.
 reality_sni_domain_candidates = ["gitlab.com", "atlassian.com", "vmware.com"]
-reality_sni_subdomain_cycle_method = "words" # words or hex
-reality_sni_subdomain_cycle_words_count = 3 # limit: 1-8 inclusive
-# reality_sni_subdomain_cycle_words_syllables_count = 2 # optional alternative to range
-reality_sni_subdomain_cycle_words_syllables_range = "2-3" # inclusive, min=1 max=5, incompatible with [`reality_sni_subdomain_cycle_words_syllables_count`]
-reality_sni_subdomain_cycle_words_separators = "-." # be chosen randomly, to generate something like that: `waiter.export-axis.vmware.com`, whitespace treats as empty separator
+
+# "words" samples the bundled dictionary. "hex" generates lowercase hex digits.
+# Keep the settings for both methods when switching between them.
+reality_sni_subdomain_cycle_method = "words"
+
+# Number of words in each generated subdomain, from 1 to 8.
+reality_sni_subdomain_cycle_words_count = 3
+
+# Choose an exact syllable count per word OR an inclusive range, never both.
+# Comment out both lines to allow all counts from 1 through 5.
+# reality_sni_subdomain_cycle_words_syllables_count = 2
+reality_sni_subdomain_cycle_words_syllables_range = "2-3"
+
+# A random character separates each pair of words. A hyphen joins words in
+# one label, a dot starts a new label and whitespace joins words directly.
+# With "-.", a possible subdomain is "waiter.export-axis".
+reality_sni_subdomain_cycle_words_separators = "-."
+
+# Exclude words listed in the bundled data/words-filter.json.
 reality_sni_subdomain_cycle_words_filter_enabled = true
-reality_sni_subdomain_cycle_words_filter_excludes = ["admin"] # words filter goes bundled-in, ref: `./data/words-filter.json`, take it as an addition-list
+
+# Additional case-insensitive exclusions apply even if the filter above is off.
+reality_sni_subdomain_cycle_words_filter_excludes = ["admin"]
+
+# In "hex" mode, choose 1 to 31 random bytes. Four bytes give eight hex digits.
 reality_sni_subdomain_cycle_hex_bytes = 4
+
+# Restart the local Remnawave Node container and ask the panel to reapply Xray.
+# Requires a rootful Docker daemon and inbound rotation enabled above.
 restart_remnanode_container_enabled = true
+
+# Use the running container's name as shown by docker ps.
 restart_remnanode_container_name = "remnanode"
 
 [nginx]
-sni_stream_map_path = "/etc/nginx/stream.d/sni-map.conf" # active nginx stream map include
-reload_action = "reload" # reload or restart
+# For "nginx-sni-stream", use the absolute path of the file included inside
+# the active stream map. Each selected server name needs exactly one row.
+# Example row in the map file
+# waiter.export-axis.vmware.com xray_nidx03_idx00;
+sni_stream_map_path = "/etc/nginx/stream.d/sni-map.conf"
+
+# Apply a validated map change with "reload" or "restart". Old names stay
+# in the map until the panel reports the Node ready.
+reload_action = "reload"
