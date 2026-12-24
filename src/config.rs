@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub struct Config {
     #[serde(deserialize_with = "duration")]
     pub cycle_interval: Duration,
+
     pub networking: Networking,
     pub remnawave: Remnawave,
     pub nginx: Nginx,
@@ -35,12 +36,17 @@ pub struct Ipv4Cycle {
     pub node_access: NodeAccess,
     pub reserved_send_through_ipv4: Option<Ipv4Addr>,
     pub reserved_send_through_ipv4_fallback_behaviour: IpFallback,
+
     #[serde(default)]
     pub send_through_outbound_tags: Vec<String>,
+
     pub ufw_cycle_enabled: bool,
+
     #[serde(default)]
     pub ufw_cycle_rules: Vec<String>,
+
     pub ufw_cycle_icmp_echo_restrict_enabled: bool,
+
     #[serde(default = "before_rules_path")]
     pub ufw_before_rules_path: PathBuf,
 }
@@ -66,13 +72,17 @@ pub enum IpFallback {
     Suppress,
 }
 
+// *
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Remnawave {
     pub config_profile_uuid: Uuid,
     pub armed_inbounds_tag: Vec<String>,
+
     #[serde(default)]
     pub cycle_ipv4_hosts_uuid: Vec<Uuid>,
+
     pub cycle_ipv4_node_uuid: Uuid,
     pub cycle_xray_inbounds: RealityCycle,
 }
@@ -86,16 +96,20 @@ pub struct RealityCycle {
     pub reality_private_key_cycle_enabled: bool,
     pub reality_sni_cycle_enabled: bool,
     pub reality_sni_cycle_backend: SniBackend,
+
     #[serde(default)]
     pub reality_sni_domain_candidates: Vec<String>,
+
     pub reality_sni_subdomain_cycle_method: SniMethod,
     pub reality_sni_subdomain_cycle_words_count: usize,
     pub reality_sni_subdomain_cycle_words_syllables_count: Option<u8>,
     pub reality_sni_subdomain_cycle_words_syllables_range: Option<String>,
     pub reality_sni_subdomain_cycle_words_separators: String,
     pub reality_sni_subdomain_cycle_words_filter_enabled: bool,
+
     #[serde(default)]
     pub reality_sni_subdomain_cycle_words_filter_excludes: Vec<String>,
+
     pub reality_sni_subdomain_cycle_hex_bytes: usize,
     pub restart_remnanode_container_enabled: bool,
     pub restart_remnanode_container_name: String,
@@ -138,17 +152,14 @@ impl ReloadAction {
     }
 }
 
-pub struct ApiSettings {
-    pub base: reqwest::Url,
-    pub token: String,
-    pub watchdog: Duration,
-}
+// *
 
 impl Config {
     /// Ensures a successful result satisfies the invariants used to prepare a cycle.
     pub fn load(path: &Path) -> Result<Self> {
         let contents: String =
             fs::read_to_string(path).wrap_err_with(|| format!("read {}", path.display()))?;
+
         // TOML parser context can include a source line. Report the position only.
         let config: Self = toml::from_str(&contents).map_err(|error: toml::de::Error| {
             eyre!(
@@ -157,7 +168,9 @@ impl Config {
                 error.span().map(|span: std::ops::Range<usize>| span.start)
             )
         })?;
+
         config.validate()?;
+
         Ok(config)
     }
 
@@ -185,21 +198,25 @@ impl Config {
                     && unique(&ip.send_through_outbound_tags),
                 "IPv4 cycling requires explicit, unique send_through_outbound_tags"
             );
+
             if ip.node_access == NodeAccess::SendThrough {
                 ensure!(
                     ip.reserved_send_through_ipv4.is_some_and(usable_ipv4),
                     "send-through mode requires a usable reserved IPv4"
                 );
             }
+
             if let Some(reserved) = ip.reserved_send_through_ipv4 {
                 ensure!(usable_ipv4(reserved), "invalid reserved send-through IPv4");
             }
+
             if ip.ufw_cycle_enabled {
                 ensure!(
                     !ip.ufw_cycle_rules.is_empty() && unique(&ip.ufw_cycle_rules),
                     "UFW requires unique rule templates"
                 );
             }
+
             if ip.ufw_cycle_icmp_echo_restrict_enabled {
                 ensure!(
                     linux_absolute(&ip.ufw_before_rules_path),
@@ -208,21 +225,26 @@ impl Config {
             }
         }
 
+        // *
+
         let r: &RealityCycle = &self.remnawave.cycle_xray_inbounds;
         if r.enabled {
             let tags: &[String] = &self.remnawave.armed_inbounds_tag;
+
             ensure!(
                 !tags.is_empty()
                     && unique(tags)
                     && tags.iter().all(|tag: &String| !tag.trim().is_empty()),
                 "REALITY rotation requires unique, nonempty inbound tags"
             );
+
             if r.reality_short_id_cycle_enabled {
                 ensure!(
                     (1..=8).contains(&r.reality_short_id_bytes),
                     "short ID needs 1 to 8 bytes"
                 );
             }
+
             if r.reality_sni_cycle_enabled {
                 ensure!(
                     !r.reality_sni_domain_candidates.is_empty()
@@ -231,6 +253,7 @@ impl Config {
                             .all(|name: &String| dns_name(name) && name.contains('.')),
                     "SNI rotation requires valid DNS domain candidates"
                 );
+
                 match r.reality_sni_subdomain_cycle_method {
                     SniMethod::Hex => ensure!(
                         (1..=31).contains(&r.reality_sni_subdomain_cycle_hex_bytes)
@@ -257,6 +280,7 @@ impl Config {
                         );
                     }
                 }
+
                 if r.reality_sni_cycle_backend == SniBackend::NginxSniStream {
                     ensure!(
                         linux_absolute(&self.nginx.sni_stream_map_path),
@@ -264,6 +288,7 @@ impl Config {
                     );
                 }
             }
+
             if r.restart_remnanode_container_enabled {
                 ensure!(
                     safe_name(&r.restart_remnanode_container_name),
@@ -271,6 +296,7 @@ impl Config {
                 );
             }
         }
+
         Ok(())
     }
 }
@@ -283,10 +309,12 @@ impl RealityCycle {
                 .as_deref(),
         ) {
             (Some(count), None) => (count, count),
+
             (None, Some(range)) => {
                 let (min, max): (&str, &str) = range
                     .split_once('-')
                     .ok_or_else(|| eyre!("syllable range must be min-max"))?;
+
                 (
                     min.parse()
                         .map_err(|_| eyre!("invalid lower syllable bound"))?,
@@ -294,16 +322,22 @@ impl RealityCycle {
                         .map_err(|_| eyre!("invalid upper syllable bound"))?,
                 )
             }
+
             (None, None) => (1, 5),
+
             _ => return Err(eyre!("choose either a syllable count or a range")),
         };
+
         ensure!(
             1 <= min && min <= max && max <= 5,
             "syllable bounds must be ordered within 1 to 5"
         );
+
         Ok(min..=max)
     }
 }
+
+// *
 
 pub struct Environment {
     values: HashMap<String, String>,
@@ -312,15 +346,18 @@ pub struct Environment {
 impl Environment {
     pub fn load(env_file: Option<&Path>) -> Result<Self> {
         let mut values: HashMap<String, String> = HashMap::new();
+
         if let Some(path) = env_file {
             let entries: dotenvy::Iter<fs::File> = dotenvy::from_path_iter(path)
                 .map_err(|_| eyre!("cannot open environment file {}", path.display()))?;
+
             for entry in entries {
                 let (key, value): (String, String) = entry
                     .map_err(|_| eyre!("invalid entry in environment file {}", path.display()))?;
                 values.insert(key, value);
             }
         }
+
         Ok(Self { values })
     }
 
@@ -332,10 +369,19 @@ impl Environment {
         let Some(value) = self.get("LOG_LEVEL") else {
             return Ok(log::LevelFilter::Trace);
         };
+
         value.trim().parse().map_err(|_| {
             eyre!("invalid LOG_LEVEL (expected off, error, warn, info, debug, or trace)")
         })
     }
+}
+
+// *
+
+pub struct ApiSettings {
+    pub base: reqwest::Url,
+    pub token: String,
+    pub watchdog: Duration,
 }
 
 impl ApiSettings {
@@ -343,8 +389,10 @@ impl ApiSettings {
         let base: String = environment
             .get("REMNAWAVE_API_BASE")
             .ok_or_else(|| eyre!("REMNAWAVE_API_BASE is required"))?;
+
         let mut base: reqwest::Url =
             reqwest::Url::parse(&base).map_err(|_| eyre!("invalid REMNAWAVE_API_BASE"))?;
+
         let loopback: bool = base.host_str().is_some_and(|host: &str| {
             host.eq_ignore_ascii_case("localhost")
                 || host
@@ -352,6 +400,7 @@ impl ApiSettings {
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
         });
+
         ensure!(
             (base.scheme() == "https" || (base.scheme() == "http" && loopback))
                 && base.host().is_some()
@@ -362,22 +411,31 @@ impl ApiSettings {
                 && base.path().trim_end_matches('/').ends_with("/api"),
             "API base must end in /api and use HTTPS or loopback HTTP"
         );
+
         let path: String = format!("{}/", base.path().trim_end_matches('/'));
         base.set_path(&path);
+
+        // *
+
         let token: String = environment
             .get("REMNAWAVE_API_TOKEN")
             .filter(|token: &String| !token.trim().is_empty())
             .ok_or_else(|| eyre!("REMNAWAVE_API_TOKEN is required"))?;
+
         ensure!(
             token.bytes().all(|byte: u8| byte.is_ascii_graphic()),
             "invalid API bearer token"
         );
+
         let watchdog: Duration = positive_duration(
             &environment
                 .get("REMNAWAVE_API_WATCHDOG")
                 .unwrap_or_else(|| "5m".into()),
         )
         .wrap_err("invalid REMNAWAVE_API_WATCHDOG")?;
+
+        // *
+
         Ok(Self {
             base,
             token,
@@ -386,6 +444,8 @@ impl ApiSettings {
     }
 }
 
+// *
+
 fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     positive_duration(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
 }
@@ -393,10 +453,12 @@ fn duration<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duratio
 fn positive_duration(input: &str) -> Result<Duration> {
     let duration: Duration = humantime::parse_duration(input)
         .map_err(|_| eyre!("expected a duration such as 4h or 5m"))?;
+
     ensure!(
         duration >= Duration::from_secs(1) && duration <= Duration::from_secs(366 * 86400),
         "duration must be between one second and 366 days"
     );
+
     Ok(duration)
 }
 

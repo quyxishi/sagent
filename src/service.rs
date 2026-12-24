@@ -29,6 +29,7 @@ const STATE_VERSION: u32 = 2;
 struct Pending {
     plan: Plan,
     attempted: usize,
+
     #[serde(default)]
     ready_to_finalize: bool,
 }
@@ -51,6 +52,7 @@ struct Store {
 impl Store {
     fn open(path: &Path) -> Result<Self> {
         ensure!(path.is_absolute(), "state directory must be absolute");
+
         match DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => (),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
@@ -59,11 +61,13 @@ impl Store {
                     .wrap_err_with(|| format!("create state directory {}", path.display()));
             }
         }
+
         let metadata: fs::Metadata = fs::symlink_metadata(path)?;
         ensure!(
             metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o077 == 0,
             "state directory must be a root-owned private directory"
         );
+
         for parent in path.ancestors().skip(1) {
             let metadata: fs::Metadata = fs::symlink_metadata(parent)?;
             ensure!(
@@ -71,8 +75,12 @@ impl Store {
                 "state directory needs root-owned parents without group/world write"
             );
         }
+
+        // *
+
         let lock_path: PathBuf = path.join("rotation.lock");
         validate_private_file(&lock_path)?;
+
         let lock: File = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -82,6 +90,7 @@ impl Store {
             .open(lock_path)?;
         lock.try_lock()
             .wrap_err("state directory is locked by another sagent process")?;
+
         Ok(Self {
             file: path.join("rotation.json"),
             _lock: lock,
@@ -100,8 +109,10 @@ impl Store {
                 pending: None,
             };
             self.save(&state)?;
+
             return Ok(state);
         }
+
         let state: State = self.read()?;
         ensure!(
             matches!(state.version, 1 | STATE_VERSION),
@@ -113,6 +124,7 @@ impl Store {
                 && state.node == r.cycle_ipv4_node_uuid,
             "state directory belongs to another panel, profile or node"
         );
+
         if let Some(pending) = &state.pending {
             ensure!(
                 pending.plan.node == state.node
@@ -120,6 +132,7 @@ impl Store {
                     && pending.attempted <= pending.plan.steps.len(),
                 "invalid pending rotation state"
             );
+
             if pending.ready_to_finalize {
                 ensure!(
                     state.version == STATE_VERSION
@@ -130,6 +143,7 @@ impl Store {
                 );
             }
         }
+
         Ok(state)
     }
 
@@ -155,12 +169,15 @@ fn validate_private_file(path: &Path) -> Result<bool> {
                 "{} must be a private root-owned regular file",
                 path.display()
             );
+
             Ok(true)
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
+
+// *
 
 pub fn run(
     api: &Api,
@@ -172,48 +189,62 @@ pub fn run(
     let stopping: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
+
     let store: Store = Store::open(state_dir)?;
     let mut startup_check: bool = true;
     let mut online: bool = true;
+
     while !stopping.load(Ordering::Relaxed) {
         if let Err(error) = api.health() {
             if once {
                 return Err(error);
             }
+
             if online {
                 log::warn!(
-                    event = "rotation_paused", phase = "api_health", retry_in_s = watchdog.as_secs(),
+                    event = "rotation_paused", phase = "api_health",
+                    retry_in_s = watchdog.as_secs(),
                     error:% = format_args!("{error:#}");
                     "Rotation paused because the Remnawave API health check failed"
                 );
             }
+
             online = false;
             pause(watchdog, &stopping);
             continue;
         }
+
         if !online {
             log::info!(event = "api_reachable"; "Remnawave API is reachable again");
             online = true;
         }
+
+        // *
+
         let mut state: State = store.load(api, cfg)?;
         if state.pending.is_some() {
             let result: Result<()> = recover(&store, api, &mut state, &stopping);
             if once {
                 return result;
             }
+
             if let Err(error) = result {
                 log::error!(
                     event = "recovery_pending", retry_in_s = watchdog.as_secs(),
                     error:% = format_args!("{error:#}");
-                    "Rotation recovery is pending. Retrying in {}", humantime::format_duration(watchdog)
+                    "Rotation recovery is pending. Retrying in {}",
+                    humantime::format_duration(watchdog)
                 );
                 pause(watchdog, &stopping);
                 continue;
             }
         }
 
+        // *
+
         let elapsed: Duration = Duration::from_secs(now().saturating_sub(state.last_cycle));
         let due: Duration = cfg.cycle_interval.saturating_sub(elapsed);
+
         if startup_check || once || due.is_zero() {
             let result: Result<()> = api
                 .snapshot(cfg)
@@ -229,12 +260,15 @@ pub fn run(
                             "Startup preflight passed. First rotation is due in {}",
                             humantime::format_duration(due)
                         );
+
                         Ok(())
                     }
                 });
+
             if once {
                 return result;
             }
+
             if let Err(error) = result {
                 log::error!(
                     event = "rotation_paused", retry_in_s = watchdog.as_secs(),
@@ -244,15 +278,21 @@ pub fn run(
                 pause(watchdog, &stopping);
                 continue;
             }
+
             startup_check = false;
         }
+
         let remaining: Duration = cfg
             .cycle_interval
             .saturating_sub(Duration::from_secs(now().saturating_sub(state.last_cycle)));
+
         pause(remaining.min(watchdog), &stopping);
     }
+
     Ok(())
 }
+
+// *
 
 fn apply(
     store: &Store,
@@ -266,12 +306,14 @@ fn apply(
         state.pending.is_none(),
         "recover the previous rotation before applying another"
     );
+
     if let Some(ip) = plan.new_ipv4 {
         ensure!(
             linux::local_ipv4(&plan.interface)?.contains(&ip),
             "selected IPv4 disappeared from the interface"
         );
     }
+
     if plan.steps.is_empty() {
         state.last_cycle = now();
         store.save(state)?;
@@ -281,12 +323,16 @@ fn apply(
         );
         return Ok(());
     }
+
+    // *
+
     state.pending = Some(Pending {
         plan,
         attempted: 0,
         ready_to_finalize: false,
     });
     store.save(state)?;
+
     if let Err(error) = apply_until_ready(store, api, state, stopping) {
         log::error!(
             event = "rotation_failed", phase = "apply", node:% = state.node,
@@ -303,6 +349,9 @@ fn apply(
             }
         };
     }
+
+    // *
+
     // Keep a durable boundary between rollback and cleanup before removing old routes.
     state.version = STATE_VERSION;
     state
@@ -311,6 +360,7 @@ fn apply(
         .ok_or_else(|| eyre!("missing active rotation"))?
         .ready_to_finalize = true;
     store.save(state)?;
+
     finish_rotation(store, api, state, stopping, started, false)
 }
 
@@ -323,11 +373,13 @@ fn run_step<T>(
     plan.log_step(index, phase, StepEvent::Started, module_path!());
     let started: Instant = Instant::now();
     let result: Result<T> = operation();
+
     let event: StepEvent<'_> = match &result {
         Ok(_) => StepEvent::Completed(started.elapsed()),
         Err(error) => StepEvent::Failed(error),
     };
     plan.log_step(index, phase, event, module_path!());
+
     result
 }
 
@@ -338,11 +390,13 @@ fn apply_until_ready(
     stopping: &AtomicBool,
 ) -> Result<()> {
     let mut xray_baseline: Option<XrayReadiness> = None;
+
     loop {
         ensure!(
             !stopping.load(Ordering::Relaxed),
             "stop requested during rotation"
         );
+
         let pending: &mut Pending = state
             .pending
             .as_mut()
@@ -353,6 +407,7 @@ fn apply_until_ready(
             .steps
             .get(index)
             .ok_or_else(|| eyre!("rotation plan has no readiness step"))?;
+
         check_step(api, &pending.plan, step)
             .wrap_err_with(|| format!("precheck {}", step.label()))
             .inspect_err(|error| {
@@ -360,6 +415,9 @@ fn apply_until_ready(
                     .plan
                     .log_step(index, "precheck", StepEvent::Failed(error), module_path!());
             })?;
+
+        // *
+
         pending.attempted += 1;
         let plan: &Plan = &state
             .pending
@@ -369,6 +427,7 @@ fn apply_until_ready(
         store.save(state).inspect_err(|error| {
             plan.log_step(index, "journal", StepEvent::Failed(error), module_path!());
         })?;
+
         let step: &Step = &plan.steps[index];
         if matches!(step, Step::WaitForNode) {
             return run_step(plan, index, "apply", || {
@@ -411,23 +470,31 @@ fn finish_rotation(
             change_step(api, &pending.plan, step, false)
                 .wrap_err_with(|| format!("apply {}", step.label()))
         })?;
+
         // Cleanup is idempotent and can be repeated if persisting progress fails.
         pending.attempted += 1;
         store.save(state)?;
     }
+
     let pending: Pending = state
         .pending
         .take()
         .ok_or_else(|| eyre!("missing active rotation"))?;
+
     state.last_cycle = now();
     store.save(state)?;
+
+    // *
+
     let steps: usize = pending.plan.steps.len();
     let elapsed: Duration = started.elapsed();
     let target: String = pending
         .plan
         .new_ipv4
         .map_or_else(String::new, |ip| format!(" to {ip}"));
+
     let duration: f64 = elapsed.as_secs_f64();
+
     if resumed {
         log::info!(
             event = "rotation_completed", phase, steps, node:% = pending.plan.node,
@@ -441,19 +508,23 @@ fn finish_rotation(
             "Rotation{target} completed in {duration:.1}s"
         );
     }
+
     Ok(())
 }
 
 fn recover(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -> Result<()> {
     let started: Instant = Instant::now();
+
     if let Some(pending) = &state.pending
         && pending.ready_to_finalize
     {
         log::info!(
             event = "cleanup_resumed", node:% = pending.plan.node,
             remaining_steps = pending.plan.steps.len() - pending.attempted;
-            "Resuming rotation cleanup for node {}", pending.plan.node
+            "Resuming rotation cleanup for node {}",
+            pending.plan.node
         );
+
         if pending.attempted < pending.plan.steps.len() {
             let index: usize = pending.plan.steps[..pending.attempted]
                 .iter()
@@ -464,36 +535,51 @@ fn recover(store: &Store, api: &Api, state: &mut State, stopping: &AtomicBool) -
                     .wrap_err("recheck node before resuming cleanup")
             })?;
         }
+
         return finish_rotation(store, api, state, stopping, started, true);
     }
+
+    // *
+
     let mut rolled_back: usize = 0;
+
     while let Some(pending) = &state.pending {
         if pending.attempted == 0 {
             break;
         }
+
         let index: usize = pending.attempted - 1;
         let step: &Step = &pending.plan.steps[index];
+
         run_step(&pending.plan, index, "rollback", || {
             change_step(api, &pending.plan, step, true)
                 .wrap_err_with(|| format!("roll back {}", step.label()))
         })?;
+
         state
             .pending
             .as_mut()
             .ok_or_else(|| eyre!("missing active rotation"))?
             .attempted = index;
+
         store.save(state)?;
         rolled_back += 1;
     }
+
     state.pending = None;
     store.save(state)?;
+
     log::info!(
         event = "rollback_completed", steps = rolled_back, node:% = state.node,
         elapsed_ms = started.elapsed().as_millis();
-        "Rollback completed for node {} after processing {rolled_back} steps", state.node
+        "Rollback completed for node {} after processing {rolled_back} steps",
+        state.node
     );
+
     Ok(())
 }
+
+// *
 
 fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
     match step {
@@ -509,6 +595,7 @@ fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
                 resource.label()
             );
         }
+
         Step::File { path, contents, .. } => {
             let (resolved, current): (PathBuf, String) = linux::managed_file(path)?;
             ensure!(
@@ -517,6 +604,7 @@ fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
                 path.display()
             );
         }
+
         Step::Firewall { rule, add } => {
             let rules: Vec<UfwRule> = linux::ufw_rules()?;
             if *add {
@@ -527,8 +615,10 @@ fn check_step(api: &Api, plan: &Plan, step: &Step) -> Result<()> {
                 "UFW rules changed since preflight"
             );
         }
+
         Step::RestartContainer { .. } | Step::WaitForNode => (),
     }
+
     Ok(())
 }
 
@@ -552,24 +642,30 @@ fn change_step(
                 } else {
                     None
                 };
+
             if current == *to {
                 return Ok(xray_baseline);
             }
+
             ensure!(
                 current == *from,
                 "{} conflicts with the rotation journal",
                 resource.label()
             );
+
             let mut payload: Value = to.clone();
             payload["uuid"] = json!(uuid);
             api.patch(resource.path(), &payload)?;
+
             ensure!(
                 api_fields(api, plan, *resource, *uuid, to)? == *to,
                 "Remnawave {} update did not persist the requested fields",
                 resource.label()
             );
+
             return Ok(xray_baseline);
         }
+
         Step::File {
             path,
             contents,
@@ -577,15 +673,18 @@ fn change_step(
         } => {
             let (from, to): (&String, &String) = order(contents, reverse);
             let (resolved, current): (PathBuf, String) = linux::managed_file(path)?;
+
             ensure!(
                 resolved == *path && (current == *from || current == *to),
                 "{} conflicts with the rotation journal",
                 path.display()
             );
+
             if current != *to {
                 linux::write_atomic(path, to.as_bytes(), Some(&fs::metadata(path)?))
                     .wrap_err_with(|| format!("replace {}", path.display()))?;
             }
+
             // Repeat reload on recovery even if the file was already restored before a crash.
             match reload {
                 FileReload::Nginx { restart } => {
@@ -600,12 +699,15 @@ fn change_step(
                 }
             }
         }
+
         Step::Firewall { rule, add } => {
             let desired: bool = *add != reverse;
             let rules: Vec<UfwRule> = linux::ufw_rules()?;
+
             if desired {
                 rule.ensure_additive(&rules)?;
             }
+
             if rule.present(&rules) != desired {
                 rule.change(desired, false)?;
                 ensure!(
@@ -614,15 +716,20 @@ fn change_step(
                 );
             }
         }
+
         Step::RestartContainer { name } if !reverse => {
             linux::docker(&["restart", "--time", "15", "--", name])?;
             linux::docker_check(name)?;
+
             let xray_baseline: XrayReadiness = XrayReadiness::before_change(api, plan.node)?;
             api.restart_node(plan.node)?;
+
             return Ok(Some(xray_baseline));
         }
+
         Step::RestartContainer { .. } | Step::WaitForNode => (),
     }
+
     Ok(None)
 }
 
@@ -639,16 +746,19 @@ fn api_fields(
         "API returned an unexpected {} UUID",
         resource.label()
     );
+
     match resource {
         Resource::Profile => {
             let nodes: &Vec<Value> = current["nodes"]
                 .as_array()
                 .ok_or_else(|| eyre!("missing attached profile nodes"))?;
+
             ensure!(
                 nodes.len() == 1 && nodes[0]["uuid"] == json!(plan.node),
                 "profile is no longer dedicated to this node"
             );
         }
+
         Resource::Node => {
             ensure!(
                 current.pointer("/configProfile/activeConfigProfileUuid")
@@ -656,6 +766,7 @@ fn api_fields(
                 "node profile changed since preflight"
             );
         }
+
         Resource::Host => {
             ensure!(
                 current.pointer("/inbound/configProfileUuid") == Some(&json!(plan.profile)),
@@ -666,6 +777,7 @@ fn api_fields(
     let fields: &serde_json::Map<String, Value> = fields
         .as_object()
         .ok_or_else(|| eyre!("expected object in API rotation state"))?;
+
     let mut selected: serde_json::Map<String, Value> = serde_json::Map::new();
     for key in fields.keys() {
         selected.insert(
@@ -676,8 +788,11 @@ fn api_fields(
                 .clone(),
         );
     }
+
     Ok(Value::Object(selected))
 }
+
+// *
 
 struct XrayReadiness {
     requested_at: Instant,
@@ -713,17 +828,20 @@ fn wait_for_node(
 ) -> Result<()> {
     let wait_since: Instant = Instant::now();
     let route: String = format!("nodes/{}", plan.node);
+
     while wait_since.elapsed() < NODE_TIMEOUT {
         ensure!(
             !stopping.load(Ordering::Relaxed),
             "stop requested while waiting for the node"
         );
+
         if let Some(ip) = plan.new_ipv4 {
             ensure!(
                 linux::local_ipv4(&plan.interface)?.contains(&ip),
                 "selected IPv4 disappeared from the interface"
             );
         }
+
         if let Ok(node) = api.get::<Node>(&route)
             && node.uuid == plan.node
             && node.config_profile.active_config_profile_uuid == Some(plan.profile)
@@ -736,8 +854,10 @@ fn wait_for_node(
         {
             return Ok(());
         }
+
         pause(Duration::from_secs(3), stopping);
     }
+
     Err(eyre!(
         "Remnawave did not report the node ready within {} seconds",
         NODE_TIMEOUT.as_secs()
@@ -761,14 +881,18 @@ fn now() -> u64 {
 
 fn pause(duration: Duration, stopping: &AtomicBool) {
     let started: Instant = Instant::now();
+
     while !stopping.load(Ordering::Relaxed) {
         let remaining: Duration = duration.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
+
         thread::sleep(remaining.min(Duration::from_secs(1)));
     }
 }
+
+// *
 
 #[cfg(test)]
 mod tests {
@@ -782,6 +906,7 @@ mod tests {
             requested_at,
             status_change: Some("2026-01-01T00:00:20.000Z".into()),
         };
+
         let mut node: Node = serde_json::from_value(json!({
             "uuid": Uuid::nil(), "address": "192.0.2.1",
             "isConnected": true, "isDisabled": false, "isConnecting": false,
@@ -797,8 +922,11 @@ mod tests {
 
         node.last_status_change = Some("2026-01-01T00:00:51.000Z".into());
         node.xray_uptime = Some(0);
+
         assert!(!readiness.ready(&node, requested_at + Duration::from_secs(25)));
+
         node.xray_uptime = Some(4);
+
         assert!(readiness.ready(&node, requested_at + Duration::from_secs(25)));
     }
 
@@ -808,16 +936,19 @@ mod tests {
         let directory: PathBuf = temp.path().join("active");
         let unavailable: PathBuf = temp.path().join("unavailable");
         fs::create_dir(&directory).unwrap();
+
         let store: Store = Store {
             file: directory.join("rotation.json"),
             _lock: tempfile::tempfile().unwrap(),
         };
+
         let api: Api = Api::new(&crate::config::ApiSettings {
             base: "http://127.0.0.1:1/api/".parse().unwrap(),
             token: "test-token".into(),
             watchdog: Duration::from_secs(1),
         })
         .unwrap();
+
         let stopping: AtomicBool = AtomicBool::new(false);
         let mut state: State = State {
             version: STATE_VERSION,
@@ -848,20 +979,29 @@ mod tests {
                 ready_to_finalize: true,
             }),
         };
+
         store.save(&state).unwrap();
 
+        // *
+
         fs::rename(&directory, &unavailable).unwrap();
+
         let error: eyre::Report =
             finish_rotation(&store, &api, &mut state, &stopping, Instant::now(), false)
                 .unwrap_err();
+
         assert!(error.to_string().contains("persist rotation journal"));
+
         fs::rename(&unavailable, &directory).unwrap();
 
         let mut reloaded: State = store.read().unwrap();
         assert!(reloaded.pending.as_ref().unwrap().ready_to_finalize);
+
         // An attempted rollback would have contacted the API and failed.
         recover(&store, &api, &mut reloaded, &stopping).unwrap();
+
         let completed: State = store.read().unwrap();
+
         assert!(completed.pending.is_none());
         assert!(completed.last_cycle > 1);
     }

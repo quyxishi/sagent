@@ -26,6 +26,8 @@ struct Word {
     num_syllables: u8,
 }
 
+// *
+
 pub struct Rotation {
     // Older SNI names and their replacements, indexed by inbound tag.
     pub sni: HashMap<String, HashMap<String, String>>,
@@ -42,6 +44,7 @@ pub fn rotate(
     let mut result: Rotation = Rotation {
         sni: HashMap::new(),
     };
+
     if !opts.enabled {
         return Ok(result);
     }
@@ -50,6 +53,7 @@ pub fn rotate(
         .get_mut("inbounds")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| eyre!("profile must have a literal inbounds array"))?;
+
     let mut used_names: HashSet<String> = reserved_sni;
     for inbound in inbounds.iter() {
         if let Some(names) = inbound
@@ -64,17 +68,25 @@ pub fn rotate(
             );
         }
     }
+
     let generator: Option<SniGenerator<'_>> = opts
         .reality_sni_cycle_enabled
         .then(|| SniGenerator::new(opts))
         .transpose()?;
+
+    // *
+
     for tag in tags {
         let mut matches = inbounds
             .iter_mut()
             .filter(|inbound: &&mut Value| inbound["tag"].as_str() == Some(tag));
+
         let inbound: &mut Value = matches
             .next()
             .ok_or_else(|| eyre!("inbound {tag} missing from raw profile"))?;
+
+        // *
+
         ensure!(
             matches.next().is_none(),
             "duplicate inbound tag {tag} in raw profile"
@@ -86,6 +98,7 @@ pub fn rotate(
                     .is_some_and(|value: &Value| value == "reality"),
             "inbound {tag} must be VLESS with REALITY security"
         );
+
         let reality: &mut serde_json::Map<String, Value> = inbound
             .pointer_mut("/streamSettings/realitySettings")
             .and_then(Value::as_object_mut)
@@ -96,19 +109,23 @@ pub fn rotate(
                 .get("privateKey")
                 .and_then(Value::as_str)
                 .ok_or_else(|| eyre!("inbound {tag} is missing the REALITY private key"))?;
+
             ensure!(
                 URL_SAFE_NO_PAD
                     .decode(old)
                     .is_ok_and(|bytes: Vec<u8>| bytes.len() == 32),
                 "invalid private key encoding on inbound {tag}"
             );
+
             let mut secret: [u8; 32] = [0; 32];
             random_bytes(&mut secret)?;
+
             let new: String = URL_SAFE_NO_PAD.encode(StaticSecret::from(secret).as_bytes());
             ensure!(
                 new != old,
                 "random key matched the current key on inbound {tag}"
             );
+
             reality.insert("privateKey".into(), json!(new));
         }
 
@@ -118,6 +135,7 @@ pub fn rotate(
                 .and_then(Value::as_array)
                 .filter(|ids: &&Vec<Value>| !ids.is_empty())
                 .ok_or_else(|| eyre!("inbound {tag} has no short IDs"))?;
+
             let mut used: HashSet<String> = HashSet::new();
             for id in ids {
                 let id: &str = id
@@ -128,8 +146,12 @@ pub fn rotate(
                             && id.bytes().all(|byte: u8| byte.is_ascii_hexdigit())
                     })
                     .ok_or_else(|| eyre!("inbound {tag} has an invalid REALITY short ID"))?;
+
                 used.insert(canonical_id(id));
             }
+
+            // *
+
             let mut new_ids: Vec<String> = Vec::with_capacity(ids.len());
             for _ in ids {
                 let mut next: Option<String> = None;
@@ -140,8 +162,14 @@ pub fn rotate(
                         break;
                     }
                 }
-                new_ids.push(next.ok_or_else(|| eyre!("could not choose distinct short IDs on inbound {tag}; increase configured ID length"))?);
+
+                new_ids.push(next.ok_or_else(|| {
+                    eyre!(
+                        "could not choose distinct short IDs on inbound {tag}; increase configured ID length"
+                    )
+                })?);
             }
+
             reality.insert("shortIds".into(), json!(new_ids));
         }
 
@@ -151,28 +179,36 @@ pub fn rotate(
                 .and_then(Value::as_array)
                 .filter(|names: &&Vec<Value>| !names.is_empty())
                 .ok_or_else(|| eyre!("inbound {tag} has no server names"))?;
+
             let mut replacements: HashMap<String, String> = HashMap::new();
             let mut new_names: Vec<String> = Vec::with_capacity(names.len());
+
             for name in names {
                 let old: String = name
                     .as_str()
                     .filter(|name: &&str| dns_name(name))
                     .ok_or_else(|| eyre!("inbound {tag} has a non-DNS REALITY server name"))?
                     .to_ascii_lowercase();
+
                 ensure!(
                     !replacements.contains_key(&old),
                     "duplicate server name on inbound {tag}"
                 );
+
                 let new: String = generator.generate(&mut used_names)?;
                 replacements.insert(old, new.clone());
                 new_names.push(new);
             }
+
             reality.insert("serverNames".into(), json!(new_names));
             result.sni.insert(tag.clone(), replacements);
         }
     }
+
     Ok(result)
 }
+
+// *
 
 struct SniGenerator<'a> {
     opts: &'a RealityCycle,
@@ -183,19 +219,23 @@ struct SniGenerator<'a> {
 impl<'a> SniGenerator<'a> {
     fn new(opts: &'a RealityCycle) -> Result<Self> {
         let mut words: Vec<String> = Vec::new();
+
         if opts.reality_sni_subdomain_cycle_method == SniMethod::Words {
             let syllables: std::ops::RangeInclusive<u8> = opts.syllables()?;
             let dictionary: Dictionary = serde_json::from_str(include_str!("../data/words.json"))?;
             let mut excluded: HashSet<String> = HashSet::new();
+
             if opts.reality_sni_subdomain_cycle_words_filter_enabled {
                 let filter: Vec<String> =
                     serde_json::from_str(include_str!("../data/words-filter.json"))?;
+
                 excluded.extend(
                     filter
                         .into_iter()
                         .map(|word: String| word.to_ascii_lowercase()),
                 );
             }
+
             excluded.extend(
                 opts.reality_sni_subdomain_cycle_words_filter_excludes
                     .iter()
@@ -214,17 +254,21 @@ impl<'a> SniGenerator<'a> {
                             && !excluded.contains(word)
                     }),
             );
+
             words.sort_unstable();
             words.dedup();
+
             ensure!(
                 !words.is_empty(),
                 "SNI word filters selected an empty dictionary"
             );
         }
+
         let separators: Vec<char> = opts
             .reality_sni_subdomain_cycle_words_separators
             .chars()
             .collect();
+
         Ok(Self {
             opts,
             words,
@@ -234,12 +278,14 @@ impl<'a> SniGenerator<'a> {
 
     fn generate(&self, used: &mut HashSet<String>) -> Result<String> {
         let mut rng: rand::rngs::ThreadRng = rand::rng();
+
         for _ in 0..256 {
             let domain: &String = self
                 .opts
                 .reality_sni_domain_candidates
                 .choose(&mut rng)
                 .ok_or_else(|| eyre!("no SNI domain candidates"))?;
+
             let subdomain: String = match self.opts.reality_sni_subdomain_cycle_method {
                 SniMethod::Hex => random_hex(self.opts.reality_sni_subdomain_cycle_hex_bytes)?,
                 SniMethod::Words => {
@@ -250,20 +296,24 @@ impl<'a> SniGenerator<'a> {
                         {
                             subdomain.push(*separator);
                         }
+
                         subdomain.push_str(
                             self.words
                                 .choose(&mut rng)
                                 .ok_or_else(|| eyre!("empty SNI dictionary"))?,
                         );
                     }
+
                     subdomain
                 }
             };
+
             let name: String = format!("{subdomain}.{}", domain.to_ascii_lowercase());
             if dns_name(&name) && used.insert(name.clone()) {
                 return Ok(name);
             }
         }
+
         Err(eyre!(
             "could not generate a unique, valid SNI with the configured naming rules"
         ))
@@ -280,14 +330,19 @@ fn random_bytes(bytes: &mut [u8]) -> Result<()> {
 
 fn random_hex(length: usize) -> Result<String> {
     use std::fmt::Write as _;
+
     let mut bytes: Vec<u8> = vec![0; length];
     random_bytes(&mut bytes)?;
+
     let mut hex: String = String::with_capacity(length * 2);
     for byte in bytes {
         write!(hex, "{byte:02x}")?;
     }
+
     Ok(hex)
 }
+
+// *
 
 #[cfg(test)]
 mod tests {
@@ -314,20 +369,29 @@ mod tests {
             restart_remnanode_container_name = "remnanode"
         "#,
         )?;
+
         let key: String = URL_SAFE_NO_PAD.encode([7; 32]);
         let old: Value = json!({
             "inbounds": [
                 {"tag": "armed", "protocol": "vless", "streamSettings": {
                     "security": "reality",
-                    "realitySettings": {"privateKey": key, "shortIds": ["00", "12"], "serverNames": ["old.example.net"], "dest": "127.0.0.1:8443"}
+                    "realitySettings": {
+                        "privateKey": key,
+                        "shortIds": ["00", "12"],
+                        "serverNames": ["old.example.net"],
+                        "dest": "127.0.0.1:8443"
+                    }
                 }},
                 {"tag": "other", "protocol": "vless"}
             ],
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         });
+
         let mut profile: Value = old.clone();
         let changes: Rotation = rotate(&mut profile, &["armed".into()], &opts, HashSet::new())?;
+
         let settings: &Value = &profile["inbounds"][0]["streamSettings"]["realitySettings"];
+
         assert_ne!(settings["privateKey"], key);
         assert_eq!(settings["dest"], "127.0.0.1:8443");
         assert_eq!(settings["shortIds"].as_array().map(Vec::len), Some(2));
@@ -336,8 +400,10 @@ mod tests {
             settings["serverNames"][0],
             changes.sni["armed"]["old.example.net"]
         );
+
         assert_eq!(profile["inbounds"][1], old["inbounds"][1]);
         assert_eq!(profile["outbounds"], old["outbounds"]);
+
         Ok(())
     }
 }

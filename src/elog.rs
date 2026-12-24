@@ -13,6 +13,7 @@ pub fn install(level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
     let colored: bool = stdout.is_terminal()
         && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
         && env::var_os("TERM").is_none_or(|value| value != "dumb");
+
     log::set_boxed_logger(Box::new(StdoutLogger {
         stdout,
         colored,
@@ -20,6 +21,7 @@ pub fn install(level: log::LevelFilter) -> Result<(), log::SetLoggerError> {
         level,
     }))?;
     log::set_max_level(level);
+
     Ok(())
 }
 
@@ -45,6 +47,8 @@ fn journal_stdout() -> bool {
     false
 }
 
+// *
+
 #[derive(Default)]
 struct Fields(String);
 
@@ -52,6 +56,7 @@ impl VisitSource<'_> for Fields {
     fn visit_pair(&mut self, key: Key<'_>, value: Value<'_>) -> Result<(), kv::Error> {
         let value: String = value.to_string();
         let _ = write!(self.0, " {key}=");
+
         if !value.is_empty()
             && value
                 .bytes()
@@ -61,12 +66,14 @@ impl VisitSource<'_> for Fields {
         } else {
             let _ = write!(self.0, "{value:?}");
         }
+
         Ok(())
     }
 }
 
 fn single_line(args: fmt::Arguments<'_>) -> String {
     let message: String = args.to_string();
+
     if !message.chars().any(char::is_control) {
         return message;
     }
@@ -79,8 +86,11 @@ fn single_line(args: fmt::Arguments<'_>) -> String {
             escaped.push(ch);
         }
     }
+
     escaped
 }
+
+// *
 
 impl log::Log for StdoutLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -97,9 +107,13 @@ impl log::Log for StdoutLogger {
         let level: log::Level = record.level();
         let module: &str = record.module_path().unwrap_or_default();
         let message: String = single_line(*record.args());
+
         let mut fields: Fields = Fields::default();
         let _ = record.key_values().visit(&mut fields);
         let separator: &str = if fields.0.is_empty() { "" } else { " |" };
+
+        // *
+
         let mut stdout: io::StdoutLock<'_> = self.stdout.lock();
         if self.colored {
             let color: Color = match level {
@@ -109,6 +123,7 @@ impl log::Log for StdoutLogger {
                 log::Level::Debug => Color::BrightBlack,
                 log::Level::Trace => Color::BrightCyan,
             };
+
             let _ = writeln!(
                 stdout,
                 "\x1b[2m{timestamp}\x1b[0m \x1b[1;{}m{level}\x1b[0m [{module}] \x1b[1m{message}\x1b[0m\x1b[2m{separator}{}\x1b[0m",
@@ -127,6 +142,7 @@ impl log::Log for StdoutLogger {
             } else {
                 ""
             };
+
             let _ = writeln!(
                 stdout,
                 "{priority}{timestamp} {level} [{module}] {message}{separator}{}",
@@ -140,10 +156,13 @@ impl log::Log for StdoutLogger {
     }
 }
 
+// *
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use log::Log;
+
+    use super::*;
 
     #[test]
     fn verbosity_filters_direct_log_records() {
@@ -153,11 +172,13 @@ mod tests {
             journal: false,
             level: log::LevelFilter::Info,
         };
+
         for (level, expected) in [(log::Level::Info, true), (log::Level::Debug, false)] {
             let record: log::Record<'_> = log::Record::builder()
                 .level(level)
                 .target("sagent::service")
                 .build();
+
             assert_eq!(logger.enabled(record.metadata()), expected);
         }
     }
@@ -174,10 +195,12 @@ mod tests {
         fields
             .visit_pair("error".into(), "first line\nnext \"quoted\" line".into())
             .unwrap();
+
         assert_eq!(
             fields.0,
             r#" operation=ufw_rule_add elapsed_ms=147 error="first line\nnext \"quoted\" line""#
         );
+
         assert_eq!(
             single_line(format_args!("Invalid path\nwith an escape \x1b")),
             r"Invalid path\nwith an escape \u{1b}"

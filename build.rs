@@ -9,6 +9,8 @@ fn main() {
         .output()
         .expect("Failed to execute rustc");
 
+    // *
+
     println!(
         "cargo:rustc-env=CARGO_PKG_PROFILE={}",
         env::var("PROFILE").unwrap()
