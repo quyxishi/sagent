@@ -6,18 +6,41 @@
 
 ## Getting Started
 
-Install `sagent` directly on the node as a [systemd service](/systemd/sagent.service). It runs as root so it can update host files such as the nginx stream map and UFW's `before.rules`.
+Install `sagent` directly on the node using [systemd](/systemd/sagent.service) or [OpenRC](/openrc/sagent). It runs as root so it can update host files such as the nginx stream map and UFW's `before.rules`.
 
-### Install the latest GitHub release
+### Install or update with one command
 
-On **Debian 13**, install the required packages.
+On Debian-based systems (AMD64 or ARM64), run this command in an interactive terminal. The installer detects systemd or OpenRC. You'll need `curl` and, unless you're root, `sudo`.
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/quyxishi/sagent/main/install.sh | sh
+```
+
+The installer checks the latest GitHub release. It verifies the binary against `SHA256SUMS` and runs it with `--help` before replacing an existing executable. OpenRC requires a release that includes `openrc/sagent`.
+
+- **Fresh install** — The installer creates missing files in `/etc/sagent` and registers the service. It offers to open both configuration files in your editor and run [preflight checks](#verify). After the checks pass, you can enable and start the service. If you skip setup, the service stays stopped. Resume with [Edit the configuration](#edit-the-configuration).
+- **Update** — The installer asks before replacing the binary and restarting a running service. It preserves your configuration, service definition and rotation state. A stopped service stays stopped. If the restart fails, the installer restores the previous binary and attempts to bring the service back up.
+- **Repair** — If the binary already matches the release, the installer skips the restart. For a stopped service, it offers to restore missing configuration or service files from the release. Review any restored examples before starting the service.
+
+### Uninstall completely
+
+> [!WARNING]
+> Finish any [pending recovery](#recovery) first. After confirmation, the installer stops and disables the service and removes its definition, the binary, `/etc/sagent` (including API credentials) and `/var/lib/sagent` (including rotation state). This does not undo changes already applied to the node or panel.
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/quyxishi/sagent/main/install.sh | sh -s -- uninstall
+```
+
+### Install the latest GitHub release manually
+
+Install the required packages.
 
 ```shell
 sudo apt update
 sudo apt install -y ca-certificates curl iproute2 jq
 ```
 
-The following commands detect AMD64 or ARM64, verify the binary against `SHA256SUMS`, and save the matching configuration examples and systemd unit in a new directory.
+The following commands detect AMD64 or ARM64, verify the binary against `SHA256SUMS`, and save the matching configuration examples and service files in a new directory.
 
 ```shell
 (
@@ -38,8 +61,16 @@ The following commands detect AMD64 or ARM64, verify the binary against `SHA256S
   curl -fsSLO "$download/SHA256SUMS"
   grep "  $binary$" SHA256SUMS | sha256sum --check --strict
   curl -fsSL "https://github.com/$repo/archive/refs/tags/$tag.tar.gz" -o source.tar.gz
+  if [ -d /run/systemd/system ]; then
+    service=systemd/sagent.service
+  elif [ -f /run/openrc/softlevel ]; then
+    service=openrc/sagent
+  else
+    echo "Expected systemd or OpenRC" >&2
+    exit 1
+  fi
   tar -xzf source.tar.gz --strip-components=1 --wildcards \
-    '*/sagent.toml' '*/.env.example' '*/systemd/sagent.service'
+    '*/sagent.toml' '*/.env.example' "*/$service"
   sudo install -m 0755 "$binary" /usr/local/bin/sagent
 )
 ```
@@ -48,7 +79,7 @@ After installation, run `cd sagent-install` and continue with [Configure the nod
 
 ### Build from source instead
 
-From the repository root on **Debian 13**, install the build dependencies and use the same Rust toolchain as CI.
+From the repository root, install the build dependencies and use the same Rust toolchain as CI. If your distribution doesn't package `rustup`, install it from [rustup.rs](https://rustup.rs/) and omit it from the package list.
 
 ```shell
 sudo apt update
@@ -67,6 +98,8 @@ sudo install -d -m 0755 /etc/sagent
 sudo install -m 0600 sagent.toml /etc/sagent/sagent.toml
 sudo install -m 0600 .env.example /etc/sagent/sagent.env
 ```
+
+### Edit the configuration
 
 > [!WARNING]
 > The [example configuration](/sagent.toml) enables IPv4 cycling, UFW changes, nginx updates and Remnawave Node container restarts. Replace the example addresses, ports and identifiers with your own. Disable anything you don't use.
@@ -90,11 +123,30 @@ sudo /usr/local/bin/sagent check --config /etc/sagent/sagent.toml --env-file /et
 
 ### Start the service
 
+For manual installations, run the first block for your service manager. If the installer already registered the service, skip to the second block.
+
+**systemd**
+
 ```shell
 sudo install -m 0644 systemd/sagent.service /etc/systemd/system/sagent.service
 sudo systemctl daemon-reload
+```
+
+```shell
 sudo systemctl enable --now sagent.service
 sudo journalctl -u sagent.service -f
+```
+
+**OpenRC**
+
+```shell
+sudo install -m 0755 openrc/sagent /etc/init.d/sagent
+```
+
+```shell
+sudo rc-update add sagent default
+sudo rc-service sagent start
+sudo rc-service sagent status
 ```
 
 On a fresh installation, `sagent` checks the node at startup and waits one `cycle_interval` before the first rotation (`4h` in the example). The schedule survives restarts.
@@ -104,7 +156,7 @@ On a fresh installation, `sagent` checks the node at startup and waits one `cycl
 
 ### Run a single rotation
 
-To rotate immediately, stop the service and run `once`.
+To rotate immediately, stop the service and run `once`. On OpenRC, use `sudo rc-service sagent stop` and `sudo rc-service sagent start` in place of the two `systemctl` commands.
 
 ```shell
 sudo systemctl stop sagent.service
@@ -115,6 +167,8 @@ sudo systemctl start sagent.service
 If a rotation is already pending, `once` [recovers it](#recovery) and exits without starting another.
 
 ### Logging
+
+Follow the service log with `sudo journalctl -u sagent.service -f` on systemd or `sudo tail -F /var/lib/sagent/sagent.log` on OpenRC.
 
 Set `LOG_LEVEL` in `/etc/sagent/sagent.env`. The [example environment file](/.env.example) uses `info` for rotation progress. Use `debug` for step timings, `trace` for maximum detail, `warn` or `error` for quieter logs, or `off` to disable logging. The process environment takes precedence over `--env-file`. If neither sets a level, `sagent` uses `trace`.
 
@@ -167,3 +221,5 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+Run the [installer tests](/tests/installer.py) separately on Linux with `sudo python3 tests/installer.py`. They use disposable chroots with simulated GitHub releases, systemd and OpenRC.
