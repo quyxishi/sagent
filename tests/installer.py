@@ -54,6 +54,7 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+if [ -e "/fixture/timeout-${url##*/}" ]; then exit 28; fi
 case "$url" in
     https://github.com/quyxishi/sagent/releases/latest)
         printf '%s' https://github.com/quyxishi/sagent/releases/tag/v1.2.3 ;;
@@ -280,7 +281,6 @@ def build_base(root):
     stub("sudo", r"""
 printf 'sudo %s\n' "$*" >> /fixture/events
 case "$1" in
-    -v) exit 0 ;;
     -e) shift 2; exec sensible-editor "$@" ;;
     --) shift; exec "$@" ;;
     *) exit 1 ;;
@@ -334,6 +334,23 @@ class InstallerTests(unittest.TestCase):
                 prefix = fixture.read("fixture/SHA256SUMS")[:12]
                 self.assertIn(f"{prefix}: Download complete  4.00MB", output)
                 self.assertIn(f"{prefix}: Verification complete", output)
+
+    def test_release_metadata_timeout(self):
+        for endpoint, message, error in (
+            ("latest", "Looking up the latest release", "Could not find the latest"),
+            ("SHA256SUMS", "Downloading SHA256SUMS", "Could not download SHA256SUMS"),
+        ):
+            with self.subTest(endpoint=endpoint):
+                fixture = self.fixture()
+                fixture.write(f"fixture/timeout-{endpoint}", "")
+                code, output = fixture.run()
+                self.assertNotEqual(code, 0)
+                self.assertIn(message, output)
+                self.assertIn(error, output)
+                request = fixture.read("fixture/downloads").splitlines()[-1]
+                self.assertIn("--max-time 30", request)
+                self.assertIn("--retry-max-time 45", request)
+                self.assertEqual(fixture.events(), [])
 
     def test_bad_checksum_and_noninteractive_runs_leave_host_untouched(self):
         fixture = self.fixture()
@@ -585,7 +602,7 @@ class InstallerTests(unittest.TestCase):
         (fixture.root / "bin/ip").unlink()
         fixture.write("bin/id", "#!/bin/sh\nprintf '%s\\n' 1000\n", 0o755)
         self.installed(fixture, "", "n")
-        self.assertIn("sudo -v", fixture.events())
+        self.assertEqual(fixture.events()[0], "sudo -- test -d /")
         self.assertIn("apt-get install -y -- iproute2", fixture.events())
         self.assertIn("sudo -e -- /etc/sagent/sagent.env /etc/sagent/sagent.toml",
                       fixture.events())

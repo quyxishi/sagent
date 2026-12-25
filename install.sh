@@ -65,7 +65,8 @@ as_root() {
 authorize() {
     if [ "$user_id" != 0 ]; then
         need sudo
-        sudo -v <&3 || die 'Root privileges are required.'
+        # sudo -v can require a password even for NOPASSWD commands.
+        as_root test -d / <&3 || die 'Root privileges are required.'
     fi
 }
 
@@ -176,12 +177,17 @@ check_paths() {
 
 download() {
     curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error \
-        --location --connect-timeout 15 --retry 2 "$@"
+        --location --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 2 "$@"
+}
+
+release_metadata() {
+    download --max-time 30 --retry-max-time 45 "$@"
 }
 
 fetch_release() {
     release_url=https://github.com/$repo/releases
-    latest=$(download --output /dev/null --write-out '%{url_effective}' "$release_url/latest") ||
+    printf '  Looking up the latest release at %s/latest\n' "$release_url"
+    latest=$(release_metadata --output /dev/null --write-out '%{url_effective}' "$release_url/latest") ||
         die 'Could not find the latest GitHub release.'
     case "$latest" in
         "$release_url/tag/"*) tag=${latest#"$release_url/tag/"} ;;
@@ -191,7 +197,8 @@ fetch_release() {
         ''|.|..|*[!a-zA-Z0-9._-]*) die 'The latest release has an unsupported tag.' ;;
     esac
     asset=sagent-linux-$arch
-    download "$release_url/download/$tag/SHA256SUMS" --output "$work/SHA256SUMS" ||
+    printf '  Downloading SHA256SUMS for %s\n' "$tag"
+    release_metadata "$release_url/download/$tag/SHA256SUMS" --output "$work/SHA256SUMS" ||
         die "Could not download SHA256SUMS for $tag."
     checksum=$(LC_ALL=C awk -v asset="$asset" '
         $2 == asset || $2 == "*" asset { count++; hash = $1 }
