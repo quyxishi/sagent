@@ -3,6 +3,7 @@ name = "sagent"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
+license = "Apache-2.0"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
