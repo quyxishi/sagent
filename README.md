@@ -223,3 +223,7 @@ cargo test --locked
 ```
 
 Run the [installer tests](/tests/installer.py) separately on Linux with `sudo python3 tests/installer.py`. They use disposable chroots with simulated GitHub releases, systemd and OpenRC.
+
+## License
+
+Apache 2.0 License, see [LICENSE](https://github.com/quyxishi/sagent/blob/main/LICENSE).
