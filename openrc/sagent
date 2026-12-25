@@ -1,0 +1,46 @@
+#!/sbin/openrc-run
+# These variables and hooks are consumed by openrc-run.
+# shellcheck shell=sh disable=SC2034
+
+description="Remnawave node rotation agent"
+command="/usr/local/bin/sagent"
+command_args="serve --config /etc/sagent/sagent.toml --env-file /etc/sagent/sagent.env"
+directory="/etc/sagent"
+umask="0077"
+supervisor="supervise-daemon"
+respawn_delay=10
+respawn_max=0
+retry="TERM/300/KILL/5"
+output_log="/var/lib/sagent/sagent.log"
+error_log="$output_log"
+required_files="/etc/sagent/sagent.toml /etc/sagent/sagent.env"
+
+depend() {
+    after localmount net networking network-online docker nginx ufw
+}
+
+start_pre() {
+    state_dir=/var/lib/sagent
+    if [ -L "$state_dir" ]; then
+        eerror "$state_dir must be a real directory"
+        return 1
+    fi
+    if [ -e "$state_dir" ]; then
+        metadata=$(stat -c '%u %a' -- "$state_dir") || return 1
+        mode=${metadata#* }
+        if [ ! -d "$state_dir" ] || [ "${metadata% *}" != 0 ] || [ "$((0$mode & 077))" != 0 ]; then
+            eerror "$state_dir must be a private root-owned directory"
+            return 1
+        fi
+    fi
+    checkpath -d -m 0700 -o root:root "$state_dir" || return 1
+    if [ -L "$output_log" ] ||
+        { [ -e "$output_log" ] && { [ ! -f "$output_log" ] ||
+            [ "$(stat -c '%u:%a:%h' -- "$output_log")" != 0:600:1 ]; }; }; then
+        eerror "$output_log must be a private root-owned regular file"
+        return 1
+    fi
+    if [ ! -e "$output_log" ]; then
+        (umask 077; set -C; : > "$output_log")
+    fi
+}

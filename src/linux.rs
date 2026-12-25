@@ -216,7 +216,33 @@ pub fn nginx_check(map_path: &Path) -> Result<()> {
         });
 
     ensure!(included, "nginx does not include the configured SNI map");
-    command("systemctl", &["is-active", "--quiet", "nginx.service"])?;
+    nginx_service(NginxAction::Status)
+}
+
+pub enum NginxAction {
+    Status,
+    Reload,
+    Restart,
+}
+
+impl NginxAction {
+    fn invocation(&self, openrc: bool) -> (&'static str, &'static [&'static str]) {
+        match (openrc, self) {
+            (true, Self::Status) => ("rc-service", &["nginx", "status"]),
+            (true, Self::Reload) => ("rc-service", &["nginx", "reload"]),
+            (true, Self::Restart) => ("rc-service", &["nginx", "restart"]),
+            (false, Self::Status) => ("systemctl", &["is-active", "--quiet", "nginx.service"]),
+            (false, Self::Reload) => ("systemctl", &["reload", "nginx.service"]),
+            (false, Self::Restart) => ("systemctl", &["restart", "nginx.service"]),
+        }
+    }
+}
+
+pub fn nginx_service(action: NginxAction) -> Result<()> {
+    let openrc: bool =
+        !Path::new("/run/systemd/system").is_dir() && Path::new("/run/openrc/softlevel").is_file();
+    let (program, args) = action.invocation(openrc);
+    command(program, args)?;
 
     Ok(())
 }
@@ -672,6 +698,29 @@ fn parse_ufw_listing(line: &str) -> Result<Option<UfwRule>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nginx_commands_follow_the_service_manager() {
+        for (action, name) in [
+            (NginxAction::Status, "status"),
+            (NginxAction::Reload, "reload"),
+            (NginxAction::Restart, "restart"),
+        ] {
+            let (program, args) = action.invocation(true);
+
+            assert_eq!(program, "rc-service");
+            assert_eq!(args, ["nginx", name]);
+
+            let (program, args) = action.invocation(false);
+
+            assert_eq!(program, "systemctl");
+            if name == "status" {
+                assert_eq!(args, ["is-active", "--quiet", "nginx.service"]);
+            } else {
+                assert_eq!(args, [name, "nginx.service"]);
+            }
+        }
+    }
 
     #[test]
     fn nginx_rotation_preserves_upstreams_comments_and_unrelated_entries() -> Result<()> {

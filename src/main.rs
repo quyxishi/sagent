@@ -26,7 +26,7 @@ use eyre::eyre;
 // *
 
 #[derive(Parser)]
-#[command(arg_required_else_help = true, args_override_self = true)]
+#[command(version, arg_required_else_help = true, args_override_self = true)]
 struct Args {
     #[arg(value_enum)]
     mode: Mode,

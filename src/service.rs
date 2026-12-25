@@ -691,10 +691,11 @@ fn change_step(
             match reload {
                 FileReload::Nginx { restart } => {
                     linux::command("nginx", &["-t", "-q"])?;
-                    linux::command(
-                        "systemctl",
-                        &[if *restart { "restart" } else { "reload" }, "nginx.service"],
-                    )?;
+                    linux::nginx_service(if *restart {
+                        linux::NginxAction::Restart
+                    } else {
+                        linux::NginxAction::Reload
+                    })?;
                 }
                 FileReload::Ufw => {
                     linux::command("ufw", &["reload"])?;
